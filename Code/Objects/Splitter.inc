@@ -39,11 +39,11 @@ Object Splitter, SplitterID, Window
   RedefineMethod    OnSize,         WPARAM, LPARAM
   RedefineMethod    Store,          $ObjPtr(Stream)
   RedefineMethod    WndProc,        DWORD, WPARAM, LPARAM
+  RedefineMethod    OnLButtonUp,    WPARAM, LPARAM
+  RedefineMethod    OnMouseMove,    WPARAM, LPARAM
 
   VirtualEvent      OnLButtonDown,  WM_LBUTTONDOWN
-  VirtualEvent      OnLButtonUp,    WM_LBUTTONUP
   VirtualEvent      OnMouseHover,   WM_MOUSEHOVER, WM_RBUTTONDOWN
-  VirtualEvent      OnMouseMove,    WM_MOUSEMOVE
   VirtualEvent      OnNotify,       WM_NOTIFY
   VirtualEvent      OnPaint,        WM_PAINT
   VirtualEvent      OnSetCursor,    WM_SETCURSOR
@@ -258,6 +258,7 @@ Method Splitter.OnLButtonUp, uses xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "Splitter.OnLButtonUp"
   SetObject xsi
+  ACall xsi.OnLButtonUp, wParam, lParam
   .ifBitSet [xsi].dFlags, SPT_FLAG_MOVING
     BitClr [xsi].dFlags, SPT_FLAG_MOVING
     invoke ReleaseCapture
@@ -386,6 +387,7 @@ Method Splitter.OnMouseMove, uses xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "Splitter.OnMouseMove"
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
   .ifBitSet [xsi].dFlags, SPT_FLAG_MOVING
     invoke GetClientRect, [xsi].hParent, addr PntRect   ;Parent client area
     invoke MapWindowPoints, [xsi].hParent, HWND_DESKTOP, addr PntRect, 2

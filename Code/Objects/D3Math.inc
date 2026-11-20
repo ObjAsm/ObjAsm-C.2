@@ -11,8 +11,8 @@
 ; ==================================================================================================
 
 Pi          equ         3.14159265359
-r8Deg2Rad   equ         Pi/30
-r8Rad2Deg   equ         30/Pi
+r8Deg2Rad   equ         Pi/180
+r8Rad2Deg   equ         180/Pi
 
 r4Half      equ         3F000000h                       ;Binary representation of REAL4 0.5
 r4One       equ         3F800000h                       ;Binary representation of REAL4 1.0
@@ -59,18 +59,24 @@ endm
 
 ; --------------------------------------------------------------------------------------------------
 RotateX proc pVectron:PD3Vectron, xUseVo:XWORD, xUnused:XWORD
+  ?mov ecx, pVectron                                    ;Rotate expects xcx -> Vectron
+  ?mov edx, xUseVo                                      ;  and edx = TRUE/FALSE
   Rotate r4X, r4Y, r4Z
   ret
 RotateX endp
 
 ; --------------------------------------------------------------------------------------------------
 RotateY proc pVectron:PD3Vectron, xUseVo:XWORD, xUnused:XWORD
+  ?mov ecx, pVectron                                    ;Rotate expects xcx -> Vectron
+  ?mov edx, xUseVo                                      ;  and edx = TRUE/FALSE
   Rotate r4Y, r4X, r4Z
   ret
 RotateY endp
 
 ; --------------------------------------------------------------------------------------------------
 RotateZ proc pVectron:PD3Vectron, xUseVo:XWORD, xUnused:XWORD
+  ?mov ecx, pVectron                                    ;Rotate expects xcx -> Vectron
+  ?mov edx, xUseVo                                      ;  and edx = TRUE/FALSE
   Rotate r4Z, r4X, r4Y
   ret
 RotateZ endp

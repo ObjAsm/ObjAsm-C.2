@@ -35,7 +35,7 @@ VectronCompare proc pVectron1:PD3Vectron, pVectron2:PD3Vectron, xUnused:XWORD
   mov eax, REAL4 ptr [xcx + 8]
   cmp eax, REAL4 ptr [xdx + 8]
   jnz @F
-  inc eax
+  mov eax, TRUE
   ret
 @@:
   xor eax, eax

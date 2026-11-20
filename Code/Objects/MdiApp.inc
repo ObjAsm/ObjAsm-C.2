@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      MdiApp.inc
 ; Author:     G. Friedrich
-; Version:    C.1.2
+; Version:    C.1.3
 ; Purpose:    ObjAsm support of Windows MDI application objects.
 ; Notes:      Version C.1.0, October 2017
 ;               - Initial release.
@@ -9,6 +9,9 @@
 ;               - MdiApp.OnNCDestroy moved to WinApp.
 ;             Version C.1.2, March 2025
 ;               - MdiApp.Run Accelerator handling corrected.
+;             Version C.1.3, November 2025
+;               - Support of the custom Non Client area of Window added: MdiApp.DefProc,
+;                 MdiChildWnd.DefProc and MdiChildWnd.OnMdiActivate.
 ; ==================================================================================================
 
 
@@ -20,10 +23,12 @@ IDM_FIRSTCHILD equ 50000                                ;Must be larger than any
 ; --------------------------------------------------------------------------------------------------
 
 Object MdiChildWnd, MdiChildWndID, Window               ;Child window of MdiApp.
-  RedefineMethod    OnGetMinMaxInfo,WPARAM, LPARAM 
+  RedefineMethod    DefProc,        DWORD, WPARAM, LPARAM
+  RedefineMethod    OnGetMinMaxInfo,WPARAM, LPARAM
   RedefineMethod    OnSize,         WPARAM, LPARAM
   RedefineMethod    WndProc,        DWORD, WPARAM, LPARAM
 
+  VirtualEvent      OnMdiActivate,  WM_MDIACTIVATE
   VirtualEvent      OnNCDestroy,    WM_NCDESTROY
 ObjectEnd
 
@@ -75,6 +80,7 @@ ObjectEnd
 ;
 
 Object MdiApp, MdiAppID, WinApp
+  RedefineMethod    DefProc,        DWORD, WPARAM, LPARAM
   RedefineMethod    Run
   RedefineMethod    WndProc,        DWORD, WPARAM, LPARAM
 
@@ -128,6 +134,34 @@ if IMPLEMENT
 ;  invoke ShowWindow, [xsi].hWnd, SW_SHOWNORMAL
 ;  invoke UpdateWindow, [xsi].hWnd
 ;MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     MdiApp.DefProc
+; Purpose:    Default processing of a window message of the MDI frame window.
+; Arguments:  Arg1: Message identifier.
+;             Arg2: First message parameter.
+;             Arg3: Second message parameter.
+; Return:     eax = Result of the default processing, it depends on the message ID.
+; Note:       The non client event procedures of Window route everything they do not consume
+;             through this method. A frame window answers with DefFrameProc, which needs the
+;             handle of the MDI client window as second argument. For the non client messages
+;             DefFrameProc forwards to DefWindowProc anyway, the redefinition keeps the default
+;             path of the frame identical to the one DispatchEvent uses.
+;             While the client window does not exist yet, NULL is passed and DefFrameProc
+;             behaves exactly like DefWindowProc.
+
+Method MdiApp.DefProc, uses xsi, uMsg:DWORD, wParam:WPARAM, lParam:LPARAM
+  local hClient:HWND
+
+  SetObject xsi
+  mov xax, [xsi].pClientWnd
+  .if xax != NULL
+    m2m hClient, [xax].$Obj(MdiClientWnd).hWnd, xdx
+  .else
+    m2z hClient
+  .endif
+  invoke DefFrameProc, [xsi].hWnd, hClient, uMsg, wParam, lParam
+MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     MdiApp.Run
@@ -282,7 +316,7 @@ MethodEnd
 ; Return:     eax = Result of the message processing and depends on the message ID.
 
 Method MdiClientWnd.WndProc,, uMsg:DWORD, wParam:WPARAM, lParam:LPARAM
-;  DbgMessage uMsg,, "MDI Client Window"
+  DbgMessage uMsg,, "MDI Client Window"
   GetSubclassingInst MdiClientWnd, pSelf
   OCall xax::MdiClientWnd.Dispatch, pSelf, uMsg, wParam, lParam
 MethodEnd
@@ -292,6 +326,56 @@ MethodEnd
 ; ==================================================================================================
 ;    MdiChildWnd implementation
 ; ==================================================================================================
+
+; --------------------------------------------------------------------------------------------------
+; Method:     MdiChildWnd.DefProc
+; Purpose:    Default processing of a window message of an MDI child window.
+; Arguments:  Arg1: Message identifier.
+;             Arg2: First message parameter.
+;             Arg3: Second message parameter.
+; Return:     eax = Result of the default processing, it depends on the message ID.
+; Note:       An MDI child window does not answer to DefWindowProc. DefMDIChildProc keeps the
+;             activation of the child, the system commands SC_CLOSE, SC_MINIMIZE, SC_MAXIMIZE
+;             and SC_RESTORE, which the caption buttons of the custom frame post, and the
+;             position of the child inside the MDI client. Everything it does not treat itself
+;             it forwards to DefWindowProc, so the non client messages end where they did before.
+
+Method MdiChildWnd.DefProc, uses xsi, uMsg:DWORD, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  invoke DefMDIChildProc, [xsi].hWnd, uMsg, wParam, lParam
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     MdiChildWnd.OnMdiActivate
+; Purpose:    Event procedure for WM_MDIACTIVATE message. The active state of the custom non
+;             client area is taken over and the frame is repainted with the corresponding
+;             color set.
+; Arguments:  Arg1: First message parameter (child window losing the activation).
+;             Arg2: Second message parameter (child window receiving the activation).
+; Return:     eax = Result of the default processing.
+; Note:       WM_MDIACTIVATE is the authoritative signal for a child window, it reaches both
+;             children involved in the switch. A WM_NCACTIVATE does not necessarily follow it,
+;             and the WM_NCACTIVATE a child does see is generated out of this message, so the
+;             state is taken from here. Window.OnNcActivate stays in place and sets the same
+;             state again if the message arrives, UpdateNC is idempotent.
+;             DefMDIChildProc goes first: it updates the caption of the frame window and the
+;             window menu before anything of this object is painted.
+
+Method MdiChildWnd.OnMdiActivate, uses xbx xsi, wParam:WPARAM, lParam:LPARAM
+  ;DbgText "MdiChildWnd.OnMdiActivate"
+  SetObject xsi
+  invoke DefMDIChildProc, [xsi].hWnd, WM_MDIACTIVATE, wParam, lParam
+  mov xbx, xax                                          ;Keep the result
+  mov xax, lParam
+  .if xax == [xsi].hWnd
+    or [xsi].dNCState, NCS_ACTIVE
+  .else
+    and [xsi].dNCState, not NCS_ACTIVE
+    m2z [xsi].dNCHotItem
+  .endif
+  OCall xsi.UpdateNC                                    ;Does nothing without a theme
+  mov xax, xbx
+MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:    MdiChildWnd.OnGetMinMaxInfo

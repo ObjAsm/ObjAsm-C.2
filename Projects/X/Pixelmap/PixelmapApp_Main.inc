@@ -15,11 +15,11 @@ CStr szPixelmapApp, "OAC_PixelmapApp"                   ;Creates szPixelmapApp s
 Object Application, ApplicationID, SdiApp                  ;Single Document Interface App.
   RedefineMethod    Done
   RedefineMethod    Init                                ;Init method redefinition
+  RedefineMethod    OnMouseMove,  WPARAM, LPARAM
   StaticMethod      Startup
 
   VirtualEvent      OnCommand,    WM_COMMAND
   VirtualEvent      OnClose,      WM_CLOSE, WM_QUERYENDSESSION
-  VirtualEvent      OnMouseMove,  WM_MOUSEMOVE
   VirtualEvent      OnPaint,      WM_PAINT
 
   Embed     Pxm1,  Pixelmap
@@ -230,6 +230,7 @@ Method Application.OnMouseMove, uses xsi, wParam:WPARAM, lParam:LPARAM
   local Rct:RECT, Pt:POINT
   
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
   m2z Rct.left
   m2z Rct.top
   m2m Rct.right, [xsi].Pxm2.dWidth, eax

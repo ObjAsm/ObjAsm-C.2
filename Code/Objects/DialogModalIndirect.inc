@@ -9,7 +9,7 @@
 
 
 ; --------------------------------------------------------------------------------------------------
-; Object:     DialogModal
+; Object:     DialogModalIndirect
 ; Purpose:    Implement a modal dialog from a template.
 ; Notes:      These objects are destroyed by the OS when a WM_DESTROY is received.
 ;             They should NOT be destroyed directly by the user!

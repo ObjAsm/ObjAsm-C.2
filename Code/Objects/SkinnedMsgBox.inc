@@ -22,10 +22,10 @@ Object SkinnedMsgBox, SkinnedMsgBoxID, DialogModal
                                       POINTER, XWORD, POINTER, XWORD
   RedefineMethod    OnCommand,        WPARAM, LPARAM
   RedefineMethod    OnInitDialog,     WPARAM, LPARAM
+  RedefineMethod    OnNcActivate,     WPARAM, LPARAM
+  RedefineMethod    OnNcPaint,        WPARAM, LPARAM
 
   VirtualEvent      OnCtlColorStatic, WM_CTLCOLORSTATIC
-  VirtualEvent      OnNcActivate,     WM_NCACTIVATE
-  VirtualEvent      OnNcPaint,        WM_NCPAINT
 
   DefineVariable    pCaptionText,     POINTER,    NULL
   DefineVariable    pMessageText,     POINTER,    NULL
@@ -237,6 +237,7 @@ MethodEnd
 
 Method SkinnedMsgBox.OnNcActivate, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcActivate, WPARAM, LPARAM
   mov xax, wParam
   mov [xsi].dActiveCaption, eax
   OCall xsi.DrawCaptionText
@@ -252,6 +253,7 @@ MethodEnd
 
 Method SkinnedMsgBox.OnNcPaint, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcPaint, WPARAM, LPARAM
   OCall xsi.DrawCaptionText
   invoke DefWindowProc, [xsi].hWnd, WM_NCPAINT, wParam, lParam
 MethodEnd

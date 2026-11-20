@@ -29,7 +29,7 @@ MethodEnd
 
 Method D3Scene.Colorize
   SetObject xax
-  OCall [xax].pLights::Collection.ForEach, $MethodAddr(D3Light.Colorize), [xax].pObjects, NULL
+  OCall [xax].pLights::Collection.ForEach, $MethodAddr(D3Light.Colorize), [xax].pCameras, NULL
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -220,6 +220,7 @@ Method D3Scene.CreateGeoSphere, uses xbx xdi xsi, dMeridians:DWORD, dParallels:D
   .endw
 
   ;Make middle part
+  mov dBaseIndex, 1                       ;First parallel; valid if the loop below is skipped
   xor ebx, ebx
   inc ebx
   dec dParallels
@@ -251,9 +252,10 @@ Method D3Scene.CreateGeoSphere, uses xbx xdi xsi, dMeridians:DWORD, dParallels:D
   .endw
 
   ;Make north pole casquete
-  mov ecx, dBaseIndex
-  add ecx, dMeridians
+  mov ecx, dMeridians
   inc ecx
+  shl ecx, 1
+  add ecx, dBaseIndex                     ;North pole index = dBaseIndex + 2*(Meridians + 1)
   GetD3VectorFromTable pVectorMemory, ecx, xsi
   xor ebx, ebx
   .while ebx < dMeridians
@@ -271,6 +273,196 @@ Method D3Scene.CreateGeoSphere, uses xbx xdi xsi, dMeridians:DWORD, dParallels:D
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
+; Method:     D3Scene.CreateIcoSphere
+; Purpose:    Create a centered sphere D3Object made of nearly equally sized triangles.
+;             An icosahedron (20 triangles) is subdivided dLevel times. On each step, every
+;             triangle is split into 4 and the new points are projected onto the sphere.
+; Arguments:  Arg1: Subdivision level (0..ICO_MAX_LEVEL). Triangles = 20 * 4^Level
+;                   0: 20, 1: 80, 2: 320, 3: 1280, 4: 5120, 5: 20480.
+;             Arg2: Real4 Sphere radius.
+;             Arg3: Color
+; Return:     xax -> New created D3Object or NULL if failed.
+; Note:       The triangles are wound like those of CreateBox and CreateGeoSphere.
+;             Shared points are merged by D3VectronCollection.Append, so the object ends up with
+;             10 * 4^Level + 2 vectrons.
+
+ICO_MAX_LEVEL equ 5
+
+.const
+;12 points of an icosahedron on the unit sphere: (0, +-1, +-Phi)/sqrt(1 + Phi^2) and permutations
+IcoVertices D3Vector {-0.525731112,  0.850650808,  0.0}         ; 0
+            D3Vector { 0.525731112,  0.850650808,  0.0}         ; 1
+            D3Vector {-0.525731112, -0.850650808,  0.0}         ; 2
+            D3Vector { 0.525731112, -0.850650808,  0.0}         ; 3
+            D3Vector { 0.0, -0.525731112,  0.850650808}         ; 4
+            D3Vector { 0.0,  0.525731112,  0.850650808}         ; 5
+            D3Vector { 0.0, -0.525731112, -0.850650808}         ; 6
+            D3Vector { 0.0,  0.525731112, -0.850650808}         ; 7
+            D3Vector { 0.850650808,  0.0, -0.525731112}         ; 8
+            D3Vector { 0.850650808,  0.0,  0.525731112}         ; 9
+            D3Vector {-0.850650808,  0.0, -0.525731112}         ;10
+            D3Vector {-0.850650808,  0.0,  0.525731112}         ;11
+
+;20 triangles, 3 point indices each
+IcoFaces    BYTE  0, 11,  5,    0,  5,  1,    0,  1,  7,    0,  7, 10,    0, 10, 11
+            BYTE  1,  5,  9,    5, 11,  4,   11, 10,  2,   10,  7,  6,    7,  1,  8
+            BYTE  3,  9,  4,    3,  4,  2,    3,  2,  6,    3,  6,  8,    3,  8,  9
+            BYTE  4,  9,  5,    2,  4, 11,    6,  2, 10,    8,  6,  7,    9,  8,  1
+
+.code
+;Copy a D3Vector. Indices count D3Vectors from xsi (source) and xdi (destination)
+IcoCopy macro DstIndex:req, SrcReg:req, SrcIndex:req
+  mov eax, DWORD ptr [SrcReg + (SrcIndex)*sizeof(D3Vector)]
+  mov DWORD ptr [xdi + (DstIndex)*sizeof(D3Vector)], eax
+  mov eax, DWORD ptr [SrcReg + (SrcIndex)*sizeof(D3Vector) + 4]
+  mov DWORD ptr [xdi + (DstIndex)*sizeof(D3Vector) + 4], eax
+  mov eax, DWORD ptr [SrcReg + (SrcIndex)*sizeof(D3Vector) + 8]
+  mov DWORD ptr [xdi + (DstIndex)*sizeof(D3Vector) + 8], eax
+endm
+
+;Compute the point in the middle of 2 source points and project it onto the sphere.
+;The sums are commutative, so both triangles sharing an edge get bitwise identical points.
+;On entry and exit: st(0) = Radius
+IcoMidPoint macro DstIndex:req, SrcIndex1:req, SrcIndex2:req
+  ;FPU register usage                                     0   |   1   |   2   |   3   |   4   |  5
+  fld  [xsi + (SrcIndex1)*sizeof(D3Vector)].D3Vector.r4X
+  fadd [xsi + (SrcIndex2)*sizeof(D3Vector)].D3Vector.r4X ;  Sx  |   R   |       |       |       |
+  fld  [xsi + (SrcIndex1)*sizeof(D3Vector)].D3Vector.r4Y
+  fadd [xsi + (SrcIndex2)*sizeof(D3Vector)].D3Vector.r4Y ;  Sy  |  Sx   |   R   |       |       |
+  fld  [xsi + (SrcIndex1)*sizeof(D3Vector)].D3Vector.r4Z
+  fadd [xsi + (SrcIndex2)*sizeof(D3Vector)].D3Vector.r4Z ;  Sz  |  Sy   |  Sx   |   R   |       |
+  fld st(2)                                             ;  Sx  |  Sz   |  Sy   |  Sx   |   R   |
+  fmul st(0), st(0)                                     ; Sx^2 |  Sz   |  Sy   |  Sx   |   R   |
+  fld st(2)                                             ;  Sy  | Sx^2  |  Sz   |  Sy   |  Sx   |  R
+  fmul st(0), st(0)                                     ; Sy^2 | Sx^2  |  Sz   |  Sy   |  Sx   |  R
+  faddp st(1), st(0)                                    ; Sum  |  Sz   |  Sy   |  Sx   |   R   |
+  fld st(1)                                             ;  Sz  |  Sum  |  Sz   |  Sy   |  Sx   |  R
+  fmul st(0), st(0)                                     ; Sz^2 |  Sum  |  Sz   |  Sy   |  Sx   |  R
+  faddp st(1), st(0)                                    ; Len^2|  Sz   |  Sy   |  Sx   |   R   |
+  fsqrt                                                 ; Len  |  Sz   |  Sy   |  Sx   |   R   |
+  fdivr st(0), st(4)                                    ; R/Len|  Sz   |  Sy   |  Sx   |   R   |
+  fmul st(1), st(0)
+  fmul st(2), st(0)
+  fmul st(3), st(0)
+  fstp st(0)                                            ;   Z  |   Y   |   X   |   R   |       |
+  fstp [xdi + (DstIndex)*sizeof(D3Vector)].D3Vector.r4Z
+  fstp [xdi + (DstIndex)*sizeof(D3Vector)].D3Vector.r4Y
+  fstp [xdi + (DstIndex)*sizeof(D3Vector)].D3Vector.r4X ;   R  |       |       |       |       |
+endm
+
+Method D3Scene.CreateIcoSphere, uses xbx xdi xsi, dLevel:DWORD, r4Radius:REAL4, Color:COLORREF
+  local pSphere:$ObjPtr(D3Object), pSrc:POINTER, pDst:POINTER
+  local dTriCount:DWORD, dBufferSize:DWORD
+
+  .if dLevel > ICO_MAX_LEVEL
+    mov dLevel, ICO_MAX_LEVEL
+  .endif
+
+  ;Allocate 2 buffers, each for the final number of triangles (3 D3Vectors per triangle).
+  ;On each subdivision step, the triangles are read from one buffer and written to the other.
+  mov ecx, dLevel
+  shl ecx, 1
+  mov eax, 20
+  shl eax, cl                                           ;eax = 20 * 4^Level
+  mov edx, 3*sizeof(D3Vector)
+  mul edx
+  mov dBufferSize, eax
+  mov pSrc, $MemAlloc(eax)
+  .if xax == NULL
+    jmp @@Exit                                          ;Return NULL
+  .endif
+  mov pDst, $MemAlloc(dBufferSize)
+  .if xax == NULL
+    MemFree pSrc
+    xor eax, eax
+    jmp @@Exit                                          ;Return NULL
+  .endif
+
+  ;Fill the source buffer with the 20 triangles of the icosahedron, scaled to the radius
+  fld r4Radius                                          ;   R
+  mov xdi, pSrc
+  lea xsi, IcoFaces
+  mov ebx, 20*3
+  .repeat
+    movzx eax, BYTE ptr [xsi]                           ;Point index
+    lea xax, [xax + 2*xax]
+    lea xdx, IcoVertices
+    lea xdx, [xdx + 4*xax]                              ;xdx -> IcoVertices[Index]
+    fld [xdx].D3Vector.r4X
+    fmul st(0), st(1)
+    fstp [xdi].D3Vector.r4X
+    fld [xdx].D3Vector.r4Y
+    fmul st(0), st(1)
+    fstp [xdi].D3Vector.r4Y
+    fld [xdx].D3Vector.r4Z
+    fmul st(0), st(1)
+    fstp [xdi].D3Vector.r4Z
+    add xdi, sizeof(D3Vector)
+    inc xsi
+    dec ebx
+  .until ZERO?
+  mov dTriCount, 20
+
+  ;Subdivide
+  ;                    P1                 Source:  P1, P2, P3                 (xsi index 0..2)
+  ;                    /\                 Output:  P1,  M12, M31              (xdi index 0..2)
+  ;                   /  \                         M12, P2,  M23              (xdi index 3..5)
+  ;              M12 /____\ M31                    M31, M23, P3               (xdi index 6..8)
+  ;                 /\    /\                       M12, M23, M31              (xdi index 9..11)
+  ;                /  \  /  \
+  ;            P2 /____\/____\ P3         All 4 triangles keep the winding of the source triangle.
+  ;                   M23
+  .while dLevel > 0
+    mov xsi, pSrc
+    mov xdi, pDst
+    mov ebx, dTriCount
+    .repeat
+      IcoMidPoint 1, 0, 1                               ;M12
+      IcoMidPoint 5, 1, 2                               ;M23
+      IcoMidPoint 2, 2, 0                               ;M31
+      IcoCopy  0, xsi, 0                                ;P1
+      IcoCopy  4, xsi, 1                                ;P2
+      IcoCopy  8, xsi, 2                                ;P3
+      IcoCopy  3, xdi, 1                                ;M12
+      IcoCopy  9, xdi, 1                                ;M12
+      IcoCopy  7, xdi, 5                                ;M23
+      IcoCopy 10, xdi, 5                                ;M23
+      IcoCopy  6, xdi, 2                                ;M31
+      IcoCopy 11, xdi, 2                                ;M31
+      add xsi, 3*sizeof(D3Vector)
+      add xdi, 12*sizeof(D3Vector)
+      dec ebx
+    .until ZERO?
+    shl dTriCount, 2
+    mov xax, pSrc                                       ;Swap buffers
+    mov xcx, pDst
+    mov pSrc, xcx
+    mov pDst, xax
+    dec dLevel
+  .endw
+  fUnload                                               ;Radius
+
+  ;Build the D3Object from the triangles in the source buffer
+  mov pSphere, $OCall(pSelf.NewObject)
+  .if xax != NULL
+    mov xsi, pSrc
+    mov ebx, dTriCount
+    .repeat
+      lea xdi, [xsi + sizeof(D3Vector)]
+      lea xax, [xsi + 2*sizeof(D3Vector)]
+      OCall pSphere::D3Object.AddTriangle, xsi, xdi, xax, Color
+      add xsi, 3*sizeof(D3Vector)
+      dec ebx
+    .until ZERO?
+  .endif
+
+  MemFree pDst
+  MemFree pSrc
+  mov xax, pSphere
+@@Exit:
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
 ; Method:     D3Scene.Deserialize
 ; Purpose:    Convert serialized members.
 ; Arguments:  Arg1: -> DESER_INFO.
@@ -283,6 +475,7 @@ Method D3Scene.Deserialize, uses xsi, pDeserInfo:PDESER_INFO
   OCall [xsi].pObjects::Collection.Deserialize, pDeserInfo
   OCall [xsi].pCameras::Collection.Deserialize, pDeserInfo
   OCall [xsi].pLights::Collection.Deserialize, pDeserInfo
+  OCall xsi.Project                                     ;Owner pointers are valid from here on
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -310,12 +503,15 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     D3Scene.DestroyObject
 ; Purpose:    Destroy a D3Object from the D3Scene object.
-; Arguments:  Arg1: -> D3Light object.
+; Arguments:  Arg1: -> D3Object object.
 ; Return:     Nothing.
+; Note:       The cameras are cleared, since their TriData and projection buffers refer to the
+;             D3Object by index. Call D3Scene.Project afterwards.
 
-Method D3Scene.DestroyObject,, pObject:$ObjPtr(D3Object)
-  SetObject xcx
-  OCall [xcx].pObjects::Collection.Dispose, pObject
+Method D3Scene.DestroyObject, uses xsi, pObject:$ObjPtr(D3Object)
+  SetObject xsi
+  OCall xsi.Clear
+  OCall [xsi].pObjects::Collection.Dispose, pObject
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -381,8 +577,7 @@ Method D3Scene.Load, uses xsi, pStream:$ObjPtr(Stream), pDeserInfo:PDESER_INFO
   mov [xsi].pCameras, $OCall(pStream::DiskStream.Get, pDeserInfo)
   mov [xsi].pLights,  $OCall(pStream::DiskStream.Get, pDeserInfo)
   mov [xsi].pObjects, $OCall(pStream::DiskStream.Get, pDeserInfo)
-
-  OCall xsi.Project
+  ;The scene is projected at the end of D3Scene.Deserialize
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

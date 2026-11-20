@@ -232,6 +232,7 @@ Object ChartWnd, ChartWndID, Window
   VirtualMethod     DrawScaleY2,        HDC
   RedefineMethod    Init,               POINTER, HWND, PDEF_CHART
   RedefineMethod    Load,               $ObjPtr(Stream), PDESER_INFO  ;-> Stream
+  RedefineMethod    OnLButtonUp,        WPARAM, LPARAM
   VirtualMethod     Refresh
   VirtualMethod     Show,               HDC, PRECT
   ifdef INCLUDE_CHART_SETUP_DIALOG
@@ -239,14 +240,14 @@ Object ChartWnd, ChartWndID, Window
   endif
   RedefineMethod    Store,              $ObjPtr(Stream)               ;-> Stream
   StaticMethod      Startup
+  RedefineMethod    OnMouseMove,        WPARAM, LPARAM
   RedefineMethod    WndProc,            DWORD, WPARAM, LPARAM
 
   VirtualEvent      OnButtonDblClk,     WM_LBUTTONDBLCLK, WM_RBUTTONDBLCLK
   VirtualEvent      OnButtonDown,       WM_LBUTTONDOWN, WM_RBUTTONDOWN
-  VirtualEvent      OnButtonUp,         WM_LBUTTONUP, WM_RBUTTONUP
+  VirtualEvent      OnRButtonUp,        WM_RBUTTONUP
   VirtualEvent      OnCreate,           WM_CREATE
   VirtualEvent      OnGesture,          WM_GESTURE
-  VirtualEvent      OnMouseMove,        WM_MOUSEMOVE
   VirtualEvent      OnMouseWheel,       WM_MOUSEWHEEL
   VirtualEvent      OnNotify,           WM_NOTIFY
   VirtualEvent      OnPaint,            WM_PAINT

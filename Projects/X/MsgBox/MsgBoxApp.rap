@@ -166,7 +166,7 @@ MilestoneOnTime=2
 MilestoneOnDate=0
 MilestoneOnDateWhen=1
 MilestoneOnDateStatus=0
-MilestoneOnDateDate=10
+MilestoneOnDateDate=18
 MilestoneOnDateTimeYear=2003
 MilestoneOnDateTimeMonth=12
 MilestoneOnDateTimeDate=21
@@ -201,10 +201,10 @@ ProductVer4Range=0
 7=00FFFFFF
 
 [Size]
-2=1045,608,1045,304,4498
-1=1045,304,1045,304,587
+2=1045,608,1045,304,2216
+1=1045,304,1045,304,1238
 6=0,0,1456,414,66847
-4=0,0,0,0,229
+4=0,0,0,0,788
 31=0,0,1213,691,1416
 8=0,0,777,591,13229
 7=0,0,0,0,806
@@ -227,7 +227,7 @@ ProductVer4Range=0
 25=0,0,0,0,1955
 21=0,0,0,0,575
 22=0,0,0,0,14555
-26=0,0,0,0,143297
+26=0,0,1456,903,143297
 27=0,0,0,0,9336
 32=0,0,0,0,6558
 28=0,0,0,0,2959
@@ -239,7 +239,7 @@ ProductVer4Range=0
 40=0,0,0,0,2476
 35=0,0,0,0,771
 30=0,0,0,0,0
-41=0,0,0,0,1038
+41=0,0,0,0,9976
 42=
 36=0,0,0,0,0
 
@@ -260,19 +260,19 @@ ProductVer4Range=0
 0=
 
 [Find]
-1=".Done"
-2="DefaultBackColor"
-3="Warning"
-4="Warning!"
-5="cHlpMsg"
-6="C:\_MySoftware_\ObjAsm\Code\Lib\64\ObjAsm\\ObjMem64.lib"
-7="cErrMsg"
-8="int 3"
-9="IsDelimiterChar"
-10="DbgDec [xsi].DrawExtent.x"
+1="cAppMsg"
+2=".Done"
+3="DefaultBackColor"
+4="Warning"
+5="Warning!"
+6="cHlpMsg"
+7="C:\_MySoftware_\ObjAsm\Code\Lib\64\ObjAsm\\ObjMem64.lib"
+8="cErrMsg"
+9="int 3"
+10="IsDelimiterChar"
 [Collapse]
 1=
-2=40973
+2=8205
 4=
 6=,,
 7=
@@ -385,9 +385,9 @@ ProductVer4Range=0
 37=
 38=,
 [AutoLoad]
-AutoLoad=1,2
+AutoLoad=1,2,41,4,26
 [PTimer]
-PTimer=2127472329
+PTimer=2177554204
 [GroupExpand]
 GroupExpand=1,1,1,0,0,1,1,0
 [RADebugBP]

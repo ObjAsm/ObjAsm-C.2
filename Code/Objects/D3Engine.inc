@@ -103,7 +103,7 @@ TriVertex struc 4
   wRed          WORD        ?                   ;Valid range 0000h to FF00h
   wAlpha        WORD        ?                   ;Valid range 0000h to FF00h
 TriVertex ends
-PTriVertex typedef TriVertex
+PTriVertex typedef ptr TriVertex
 
 GradientTriangle struc 4
   dIndex1       DWORD       ?
@@ -258,6 +258,7 @@ Object D3Scene, D3SceneID, Streamable
   VirtualMethod   Colorize
   VirtualMethod   CreateBox,        POINTER, POINTER, POINTER, COLORREF ;-> WxHxD, RGB
   VirtualMethod   CreateGeoSphere,  DWORD, DWORD, REAL4, COLORREF     ;Merid., Para., Rad., RGB
+  VirtualMethod   CreateIcoSphere,  DWORD, REAL4, COLORREF            ;Level, Rad., RGB
   RedefineMethod  Done
   RedefineMethod  Deserialize,      PDESER_INFO
   VirtualMethod   DestroyCamera,    $ObjPtr(D3Camera)

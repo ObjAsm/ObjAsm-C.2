@@ -138,7 +138,7 @@ MilestoneOnTime=2
 MilestoneOnDate=0
 MilestoneOnDateWhen=1
 MilestoneOnDateStatus=0
-MilestoneOnDateDate=12
+MilestoneOnDateDate=19
 MilestoneOnDateTimeYear=2003
 MilestoneOnDateTimeMonth=12
 MilestoneOnDateTimeDate=21
@@ -173,7 +173,7 @@ ProductVer4Range=0
 7=00FFFFFF
 
 [Size]
-2=0,0,0,0,412
+2=0,0,0,0,523
 3=0,0,0,0,113224
 1=0,0,0,0,342
 4=0,0,562,490,7266
@@ -221,16 +221,16 @@ ProductVer4Range=0
 0=
 
 [Find]
-1=".err"
-2="ACall"
-3="echo 1111111111111"
-4="LockObjectAccess "
-5="JmpIfBitSet"
-6="MemFree "
-7="MemCheck "
-8="—"
-9="Process32First"
-10="hSpinnerTimer"
+1="ICFP_FPU"
+2=".err"
+3="ACall"
+4="echo 1111111111111"
+5="LockObjectAccess "
+6="JmpIfBitSet"
+7="MemFree "
+8="MemCheck "
+9="—"
+10="Process32First"
 [Collapse]
 1=
 4=
@@ -265,7 +265,7 @@ ProductVer4Range=0
 [AutoLoad]
 AutoLoad=2,24,20,21
 [PTimer]
-PTimer=1090271178
+PTimer=1090317818
 [GroupExpand]
 GroupExpand=1,1,1,0,0,1,1,0
 [RADebugBP]

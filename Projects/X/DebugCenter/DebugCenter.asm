@@ -43,14 +43,14 @@
 ;- Upgrade resource definitions like OA_Tools
 
 
-WIN32_LEAN_AND_MEAN         equ 1                       ;Necessary to exclude WinSock.inc
+WIN32_LEAN_AND_MEAN         equ 1                       ; Necessary to exclude WinSock.inc
 INTERNET_PROTOCOL_VERSION   equ 4
 
-% include @Environ(OBJASM_PATH)\Code\Macros\Model.inc   ;Include & initialize standard modules
-SysSetup OOP, WIN64, WIDE_STRING;, DEBUG(CON, INFO, RESGUARD)  ;Load OOP files and OS related objects
+% include @Environ(OBJASM_PATH)\Code\Macros\Model.inc   ; Include & initialize standard modules
+SysSetup OOP, WIN64, WIDE_STRING;, DEBUG(CON, INFO, RESGUARD)  ; Load OOP files and OS related objects
 
 % include &MacPath&fMath.inc
-% include &MacPath&DlgTmpl.inc                          ;Load dialog tempate support
+% include &MacPath&DlgTmpl.inc                          ; Load dialog tempate support
 % include &MacPath&ConstDiv.inc
 % include &COMPath&COM.inc
 
@@ -85,7 +85,7 @@ if DEBUGGING eq FALSE
   % include &MacPath&DebugShare.inc
 endif
 
-MakeObjects Primer, Stream, DiskStream                  ;Load or build the following objects
+MakeObjects Primer, Stream, DiskStream                  ; Load or build the following objects
 MakeObjects Collection, DataCollection, SortedCollection, SortedDataCollection, XWCollection
 MakeObjects WinPrimer, Window, WinApp, MdiApp
 MakeObjects Button, Hyperlink, IconButton, ColorButton
@@ -99,26 +99,26 @@ MakeObjects Array, Chart, ChartXY
 
 
 include DebugCenter_DlgFindText.inc
-include DebugCenter_Globals.inc                         ;Include application globals
+include DebugCenter_Globals.inc                         ; Include application globals
 include DebugCenter_HttpServer.inc
-include DebugCenter_Main.inc                            ;Include DebugCenter main object
+include DebugCenter_Main.inc                            ; Include DebugCenter main object
 
-start proc uses xbx                                     ;Program entry point
+start proc uses xbx                                     ; Program entry point
   mov xbx, $invoke(LoadLibrary, $OfsCStr("RichEd20.dll"))
-  SysInit                                               ;Runtime initialization of OOP model
+  SysInit                                               ; Runtime initialization of OOP model
   ResGuard_Start
   ResGuard_Version
 
-  OCall $ObjTmpl(Application)::Application.Init         ;Initialize the object data
-  OCall $ObjTmpl(Application)::Application.Run          ;Execute the application
-  OCall $ObjTmpl(Application)::Application.Done         ;Finalize it
+  OCall $ObjTmpl(Application)::Application.Init         ; Initialize the object data
+  OCall $ObjTmpl(Application)::Application.Run          ; Execute the application
+  OCall $ObjTmpl(Application)::Application.Done         ; Finalize it
 
   ResGuard_Show
   ResGuard_Stop
-  SysDone                                               ;Runtime finalization of the OOP model
-  invoke FreeLibrary, xbx                               ;Unload RichEdit library
+  SysDone                                               ; Runtime finalization of the OOP model
+  invoke FreeLibrary, xbx                               ; Unload RichEdit library
 
-  invoke ExitProcess, 0                                 ;Exit program returning 0 to the OS
+  invoke ExitProcess, 0                                 ; Exit program returning 0 to the OS
 start endp
 
 end

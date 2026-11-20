@@ -169,8 +169,11 @@ Object TextView, TextViewID, Window
   StaticMethod      Draw
   RedefineMethod    Init,               POINTER, HWND, PDEF_TEXTVIEW
   StaticMethod      GetEntryFrom,       $ObjPtr(XWCollection), POINTS
+  RedefineMethod    OnMouseMove,        WPARAM, LPARAM
+  RedefineMethod    OnSetText,          WPARAM, LPARAM
   RedefineMethod    OnSettingChange,    WPARAM, LPARAM
   RedefineMethod    OnSize,             WPARAM, LPARAM
+  RedefineMethod    OnThemeChanged,     WPARAM, LPARAM
   StaticMethod      Parse
   StaticMethod      Reset
   VirtualMethod     SetExtent
@@ -189,15 +192,12 @@ Object TextView, TextViewID, Window
   VirtualEvent      OnGetFont,          WM_GETFONT
   VirtualEvent      OnGetZoom,          EM_GETZOOM
   VirtualEvent      OnHScroll,          WM_HSCROLL
-  VirtualEvent      OnMouseMove,        WM_MOUSEMOVE
   VirtualEvent      OnMouseWheel,       WM_MOUSEWHEEL
   VirtualEvent      OnNotify,           WM_NOTIFY
   VirtualEvent      OnPaint,            WM_PAINT
   VirtualEvent      OnPrintClient,      WM_PRINTCLIENT    ;Requirend by AnimanteWindow
   VirtualEvent      OnSetFont,          WM_SETFONT
-  VirtualEvent      OnSetText,          WM_SETTEXT
   VirtualEvent      OnSetZoom,          EM_SETZOOM
-  VirtualEvent      OnThemeChanged,     WM_THEMECHANGED
   VirtualEvent      OnVScroll,          WM_VSCROLL
 
   DefineVariable    pMarkupText,        PSTRING,    NULL
@@ -2038,6 +2038,7 @@ Method TextView.OnMouseMove, uses xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "TextView.OnMouseMove"
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
   mov xCursor, IDC_ARROW
   mov xax, lParam                                       ;low-order word = x-coordinate of the cursor
   lea xdx, [xsi].InfoAreas
@@ -2366,7 +2367,7 @@ MethodEnd
 Method TextView.OnSetText, uses xsi, wParam:WPARAM, lParam:LPARAM
   ;DbgText "TextView.OnSetText"
   SetObject xsi
-  invoke DefWindowProc, [xsi].hWnd, WM_SETTEXT, wParam, lParam
+  ACall xsi.OnSetText, wParam, lParam
   invoke StrReplace, addr [xsi].pMarkupText, lParam
   OCall xsi.Reset
   OCall xsi.Parse
@@ -2579,6 +2580,7 @@ MethodEnd
 Method TextView.OnThemeChanged, uses xsi, wParam:WPARAM, lParam:LPARAM
 ;  DbgText "TextView.OnThemeChanged"
   SetObject xsi
+  ACall xsi.OnThemeChanged, wParam, lParam
   OCall xsi.Reset
   OCall xsi.Parse
   OCall xsi.SetExtent

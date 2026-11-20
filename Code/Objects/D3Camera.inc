@@ -15,10 +15,13 @@
 ; Purpose:    Clear the content of the camera.
 ; Arguments:  None.
 ; Return:     Nothing.
+; Note:       The projection buffers are released too. D3Scene.Project allocates them again with
+;             the current size of each D3Object.
 
-Method D3Camera.Clear,, Unused1:XWORD, Unused2:XWORD
-  SetObject xcx
-  OCall [xcx].pSortedTriData::SortedDataCollection.DisposeAll
+Method D3Camera.Clear, uses xsi, Unused1:XWORD, Unused2:XWORD
+  SetObject xsi
+  OCall [xsi].pSortedTriData::SortedDataCollection.DisposeAll
+  OCall [xsi].pObjectProjs::DataCollection.DisposeAll
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -101,17 +104,21 @@ MethodEnd
 ; Purpose:    Compare 2 items from the collection.
 ; Arguments:  Arg1: -> First item.
 ;             Arg2: -> Second item.
-; Return:     eax = Compare result.
+; Return:     eax = Compare result: 1 if Distance2 > Distance1, -1 if smaller, 0 if equal.
 
 Method SortedTriData.Compare,, pItem1:PTriData, pItem2:PTriData
-  local dResult:DWORD
-
   mov xdx, pItem2
   mov xcx, pItem1
-  fld [xdx].TriData.r4Distance
-  fsub [xcx].TriData.r4Distance
-  fistp dResult
-  mov eax, dResult
+  fld [xcx].TriData.r4Distance                          ;  Dist1  |
+  fld [xdx].TriData.r4Distance                          ;  Dist2  |  Dist1
+  fcompp                                                ;Compare Dist2 with Dist1 and pop both
+  fstsw ax
+  sahf
+  seta al                                               ;Dist2 > Dist1
+  setb cl                                               ;Dist2 < Dist1
+  movzx eax, al
+  movzx ecx, cl
+  sub eax, ecx
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -156,8 +163,10 @@ MethodEnd
 ; Purpose:    Move the D3Camera.
 ; Arguments:  Arg1: -> Rotation D3Vector structure.
 ;             Arg2: -> Displacement D3Vector structure.
-;             If both are NULL, Vo is copied to Vt.
+;             If no rotation is done, Vo is copied to Vt.
 ; Return:     Nothing.
+; Note:       VectronX/Y/Z are the rotation basis of the camera and are never translated.
+;             The displacement is stored in the Displacement member used by MakeProjection.
 
 Method D3Camera.Move, uses xsi, pRotation:PD3Vector, pDisplacement:PD3Vector
   local xUseVo:XWORD
@@ -200,19 +209,17 @@ Method D3Camera.Move, uses xsi, pRotation:PD3Vector, pDisplacement:PD3Vector
     .endif
   .endif
 
-  mov xdx, pDisplacement
-  .if xdx != NULL
-    fld [xdx].D3Vector.r4X
-    fld [xdx].D3Vector.r4Y
-    fld [xdx].D3Vector.r4Z
-    invoke Translate, addr [xsi].VectronX, xUseVo, 0
-    invoke Translate, addr [xsi].VectronY, xUseVo, 0
-    invoke Translate, addr [xsi].VectronZ, xUseVo, 0
-    fUnload 3
-  .elseif xUseVo == TRUE
+  .if xUseVo == TRUE                                    ;No rotation done
     invoke MoveVo2Vt, addr [xsi].VectronX, 0, 0
     invoke MoveVo2Vt, addr [xsi].VectronY, 0, 0
     invoke MoveVo2Vt, addr [xsi].VectronZ, 0, 0
+  .endif
+
+  .if pRotation != NULL
+    invoke MemClone, addr [xsi].Orientation, pRotation, sizeof(D3Vector)
+  .endif
+  .if pDisplacement != NULL
+    invoke MemClone, addr [xsi].Displacement, pDisplacement, sizeof(D3Vector)
   .endif
 MethodEnd
 

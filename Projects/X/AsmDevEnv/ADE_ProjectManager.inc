@@ -439,6 +439,7 @@ Method ProjectManager.OnLButtonUp, uses xbx xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "ProjectManager.OnLButtonUp"
   SetObject xsi
+  ACall xsi.OnLButtonUp, wParam, lParam
   .if [xsi].dDragging != FALSE
     ;Manage the "Drop" operation
     ;Get destination item.
@@ -502,6 +503,7 @@ Method ProjectManager.OnMouseMove, uses xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "ProjectManager.OnMouseMove"
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
   .if [xsi].dDragging != FALSE
     invoke GetKeyState, VK_ESCAPE
     .ifBitSet eax, BIT07

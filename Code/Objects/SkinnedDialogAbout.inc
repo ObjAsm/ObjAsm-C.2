@@ -19,10 +19,10 @@ Object SkinnedDialogAbout, SkinnedDialogAboutID, DialogModal
   RedefineMethod    Done
   VirtualMethod     DrawCaptionText
   RedefineMethod    OnInitDialog,     WPARAM, LPARAM
+  RedefineMethod    OnNcActivate,     WPARAM, LPARAM
+  RedefineMethod    OnNcPaint,        WPARAM, LPARAM
 
   VirtualEvent      OnCtlColorStatic, WM_CTLCOLORSTATIC
-  VirtualEvent      OnNcActivate,     WM_NCACTIVATE
-  VirtualEvent      OnNcPaint,        WM_NCPAINT
 
   DefineVariable    dActiveCaption,   DWORD,      FALSE
   DefineVariable    hBkgndBrush,      HBRUSH,     0
@@ -157,6 +157,7 @@ MethodEnd
 
 Method SkinnedDialogAbout.OnNcActivate, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcActivate, WPARAM, LPARAM
   m2m [xsi].dActiveCaption, DWORD ptr wParam, xax
   OCall xsi.DrawCaptionText
   invoke DefWindowProc, [xsi].hWnd, WM_NCACTIVATE, wParam, lParam
@@ -171,6 +172,7 @@ MethodEnd
 
 Method SkinnedDialogAbout.OnNcPaint, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcPaint, WPARAM, LPARAM
   OCall xsi.DrawCaptionText
   invoke DefWindowProc, [xsi].hWnd, WM_NCPAINT, wParam, lParam
 MethodEnd

@@ -12,15 +12,15 @@ Object Application, ApplicationID, SdiApp               ;Single Document Interfa
   VirtualMethod     DrawCaptionText
   RedefineMethod    Init
   StaticMethod      Startup
+  RedefineMethod    OnNcActivate,     WPARAM, LPARAM
+  RedefineMethod    OnNcPaint,        WPARAM, LPARAM
 
   VirtualEvent      OnActivateApp,    WM_ACTIVATEAPP
   VirtualEvent      OnCommand,        WM_COMMAND
   VirtualEvent      OnClose,          WM_CLOSE, WM_QUERYENDSESSION
   VirtualEvent      OnCreate,         WM_CREATE
   VirtualEvent      OnEnable,         WM_ENABLE
-  VirtualEvent      OnNcActivate,     WM_NCACTIVATE
   VirtualEvent      OnNcCreate,       WM_NCCREATE
-  VirtualEvent      OnNcPaint,        WM_NCPAINT
   VirtualEvent      OnPaint,          WM_PAINT
   VirtualEvent      OnRButtonUp,      WM_RBUTTONUP
 
@@ -307,6 +307,7 @@ MethodEnd
 
 Method Application.OnNcActivate, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcActivate, WPARAM, LPARAM
   mov xax, wParam
   and eax, 01b
   mov [xsi].dActiveCaption, eax
@@ -337,6 +338,7 @@ MethodEnd
 
 Method Application.OnNcPaint, uses xsi, wParam:WPARAM, lParam:LPARAM
   SetObject xsi
+  ACall xsi.OnNcPaint, WPARAM, LPARAM
   OCall xsi.DrawCaptionText
   OCall xsi.DrawButtons
   invoke DefWindowProc, [xsi].hWnd, WM_NCPAINT, wParam, lParam

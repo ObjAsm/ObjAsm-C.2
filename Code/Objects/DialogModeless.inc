@@ -97,6 +97,7 @@ MethodEnd
 Method DialogModeless.OnDestroy, uses xsi, wParam:WPARAM, lParam:LPARAM
   local NMH:NMHDR
 
+;  DbgText "DialogModeless.OnDestroy"
   SetObject xsi
   mrm NMH.hwndFrom, [xsi].hWnd, xcx
   mov NMH.idFrom, xsi

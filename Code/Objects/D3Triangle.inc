@@ -43,13 +43,13 @@ Method D3Triangle.Colorize, uses xbx xdi xsi, pLight:$ObjPtr(D3Light), Unused:XW
   lea xdx, [xax].D3Vectron.Vt
   invoke VectorSubVector, addr Vector31, xdx, xbx       ;Calc triangle border vector 31
 
+  lea xdi, Vector1L                                     ;xbx still -> Vt of point 1
+  mov xax, pLight
+  invoke VectorSubVector, xdi, xbx, addr [xax].$Obj(D3Light).Origin ;Calc light beam vector 1L
+
   lea xbx, NormalVector
   invoke VectorCrossVector, xbx, addr Vector31, addr Vector21 ;Calc triangle normal vector
   invoke VectorNormalize, xbx, xbx                      ;Normalize it
-
-  lea xdi, Vector1L
-  mov xax, pLight
-  invoke VectorSubVector, xdi, xbx, addr [xax].$Obj(D3Light).Origin ;Calc light beam vector
 
   invoke VectorDotVector, xbx, xdi                      ;Calc cos angle between light beam & normal
   invoke VectorModulus, xdi                             ;Calc length of light beam
@@ -58,7 +58,13 @@ Method D3Triangle.Colorize, uses xbx xdi xsi, pLight:$ObjPtr(D3Light), Unused:XW
   fstsw ax                                              ;ST(0) > 0.0   0   0   0
   sahf                                                  ;ST(0) < 0.0   0   0   1
                                                         ;ST(0) = 0.0   1   0   0
-  .if CARRY?                                            ;Unordered     1   1   1
+  .if PARITY?                                           ;Unordered     1   1   1
+    ;Points and lines have no normal vector (NaN) => use the source color
+    mov eax, [xsi].SrcColor
+    mov [xsi].OutColor1, eax
+    mov [xsi].OutColor2, eax
+    mov [xsi].OutColor3, eax
+  .elseif CARRY?
     ;Colorize the dark side
     xor eax, eax
     mov [xsi].OutColor1, eax
@@ -105,8 +111,8 @@ Method D3Triangle.Clone, uses xbx xdi xsi, pObject:POINTER, Unused:XWORD
   SetObject xsi
   mov xbx, pObject
   mov pTriangle, $New(D3Triangle)
-  OCall [xbx].$Obj(D3Object).pTriangles::Collection.Insert, xax
-  OCall xax::D3Triangle.Init, [xbx].$Obj(D3Object).pTriangles
+  OCall pTriangle::D3Triangle.Init, [xbx].$Obj(D3Object).pTriangles
+  OCall [xbx].$Obj(D3Object).pTriangles::Collection.Insert, pTriangle
 
   mov xax, [xsi].pOwner                                 ;Triangle collection
   mov xdi, [xax].$Obj(Collection).pOwner                ;D3Object

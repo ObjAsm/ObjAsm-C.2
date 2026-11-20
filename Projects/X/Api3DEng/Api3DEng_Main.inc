@@ -276,12 +276,14 @@ Method Application.Init, uses xbx xdi xsi
   OCall [xsi].pLight1::D3Light.Move, offset DplVctrLight1
 
   ;Create big blue sphere
-  OCall [xsi].pScene::D3Scene.CreateGeoSphere, OBJECT_RESOLUTION*20, OBJECT_RESOLUTION*16, 100.0, $RGB(0, 0, 255)
+  ;OCall [xsi].pScene::D3Scene.CreateGeoSphere, OBJECT_RESOLUTION*20, OBJECT_RESOLUTION*16, 100.0, $RGB(0, 0, 255)
+  OCall [xsi].pScene::D3Scene.CreateIcoSphere, 3, 150.0, $RGB(0, 0, 255)
   mov [xsi].pObject1, xax
   OCall [xsi].pObject1::D3Object.Move, NULL, offset DplVector1
 
   ;Create little grey sphere
-  OCall [xsi].pScene::D3Scene.CreateGeoSphere, OBJECT_RESOLUTION*12, OBJECT_RESOLUTION*10, 25.0, $RGB(128, 128, 128)
+  ;OCall [xsi].pScene::D3Scene.CreateGeoSphere, OBJECT_RESOLUTION*12, OBJECT_RESOLUTION*10, 25.0, $RGB(128, 128, 128)
+  OCall [xsi].pScene::D3Scene.CreateIcoSphere, 2, 25.0, $RGB(128, 128, 128)
   mov [xsi].pObject2, xax
   OCall [xsi].pObject2::D3Object.Move, NULL, offset DplVector2
 

@@ -1742,6 +1742,7 @@ Method EditorView.OnLButtonUp, uses xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "EditorView.OnLButtonUp"
   SetObject xsi
+  ACall xsi.OnLButtonUp, wParam, lParam
   BitClr [xsi].dFlags, EVF_LBUTTON_DOWN_SELBAR
   BitClr [xsi].dFlags, EVF_LBUTTON_DOWN_TEXTBOX
   invoke ReleaseCapture
@@ -1826,6 +1827,7 @@ Method EditorView.OnMouseMove, uses xbx xdi xsi, wParam:WPARAM, lParam:LPARAM
 
 ;  DbgText "EditorView.OnMouseMove"
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
   mov xbx, [xsi].pEditor
   mov dNeedRedrawing, 0
   PntS2Pnt CursorPos1, lParam

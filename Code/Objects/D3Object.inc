@@ -220,7 +220,7 @@ MethodEnd
 ;             If both are NULL, Vo is copied to Vt.
 ; Return:     Nothing.
 
-Method D3Object.Move, uses xsi, pRotation:PD3Vector, pDisplacement:PD3Vector
+Method D3Object.Move, uses xbx xdi xsi, pRotation:PD3Vector, pDisplacement:PD3Vector
   local xUseVo:XWORD
 
   SetObject xsi
@@ -293,8 +293,7 @@ MakeProjection proc uses xbx xdi xsi pVectron:PD3Vectron, pInfoMakeProj:PInfoMak
   mov xbx, [xdx].InfoMakeProj.pCamera
   mov xax, [xdx].InfoMakeProj.ppBuffer
   mov xsi, [xax]
-  mov ecx, sizeof(D3Vector)
-  add [xax], ecx
+  add POINTER ptr [xax], sizeof(D3Vector)               ;Full pointer width
 
   invoke VectorDotVector, addr [xdi].D3Vectron.Vt, addr [xbx].$Obj(D3Camera).VectronX.Vt
   fadd [xbx].$Obj(D3Camera).Displacement.r4X

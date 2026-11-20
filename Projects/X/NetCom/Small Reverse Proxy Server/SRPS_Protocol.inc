@@ -64,7 +64,7 @@ Object NetComSrpsProtocol,, NetComProtocol
 
   DefineVariable    dUseEphemeralPort,  DWORD,      TRUE          ;Setup value
   DefineVariable    ServerLocalAddr,    NETCOMADDR, {AF_INETX, 0} ;Setup Server IP + Port
-  DefineVariable    ServerRemoteAddr,   NETCOMADDR, {AF_INETX, DEFAULT_LISTENING_PORT}
+  DefineVariable    ServerRemoteAddr,   NETCOMADDR, {AF_INETX, DEFAULT_SERVER_LISTENING_PORT}
 ObjectEnd
 
 

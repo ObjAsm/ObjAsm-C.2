@@ -1,9 +1,12 @@
 ; ==================================================================================================
 ; Title:      DlgApp.inc
 ; Author:     G. Friedrich
-; Version:    C.1.3
+; Version:    C.1.4
 ; Purpose:    ObjAsm support of Dialog based Application objects.
-; Notes:      Version C.1.0, October 2017
+; Notes:      Version C.1.4, November 2025
+;               - WndProc returns the non client results the way a dialog procedure has to,
+;                 through NCDlgReturn. See the note there.
+;             Version C.1.0, October 2017
 ;               - Initial release.
 ;             Version C.1.1, January 2020
 ;               - DlgApp.OnNCDestroy moved to WinApp.
@@ -140,7 +143,10 @@ MethodEnd
 ; Note:       Window handle is passed in pSelf (hidden parameter).
 
 Method DlgApp.WndProc, uses xsi, uMsg:DWORD, wParam:WPARAM, lParam:LPARAM
+  local bDispatched:DWORD
+
 ;  DbgMessage uMsg,, "DlgApp Messages"
+  m2z bDispatched
   .if uMsg == WM_INITDIALOG
     mov xsi, lParam
     test xsi, xsi
@@ -153,7 +159,16 @@ Method DlgApp.WndProc, uses xsi, uMsg:DWORD, wParam:WPARAM, lParam:LPARAM
     jz @@EOM
     mov xsi, xax
   .endif
+  mov bDispatched, TRUE
   DispatchEvent                                         ; xsi -> Object Instance
+  ;This is a DIALOG procedure: its result is a BOOL and not the result of the message. The non
+  ;client events of Window return real results, zero among them, which the dialog manager reads
+  ;as "not handled" and processes a second time. NCDlgReturn puts the result of those messages
+  ;where a dialog has to put it, in DWLP_MSGRESULT, and answers TRUE instead. Everything else
+  ;passes through unchanged. pSelf is the window HANDLE in this method.
+  .if bDispatched != FALSE
+    invoke NCDlgReturn, pSelf, uMsg, xax
+  .endif
 MethodEnd
 
 endif

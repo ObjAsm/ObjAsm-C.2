@@ -90,6 +90,8 @@ include SRPS_Main.inc                                   ;Application object
 
 .code
 start proc                                              ;Program entry point
+  local sdExitCode:SDWORD
+
   SysInit                                               ;Runtime initialization of OOP model
 
   DbgClearTxt "SRPS"                                    ;Clear this DbgCenter text window
@@ -99,10 +101,13 @@ start proc                                              ;Program entry point
   endif
   OCall $ObjTmpl(Application)::Application.Init         ;Initialize application
   OCall $ObjTmpl(Application)::Application.Run          ;Execute application
+  mov sdExitCode, eax                                   ;Run returns the code the application
+                                                        ;  posted, or -1 if the dialog was never
+                                                        ;  created. Done returns something else.
   OCall $ObjTmpl(Application)::Application.Done         ;Finalize application
 
   SysDone                                               ;Runtime finalization of the OOP model
-  invoke ExitProcess, 0                                 ;Exit program returning 0 to the OS
+  invoke ExitProcess, sdExitCode                        ;Exit program returning that code
 start endp
 
 end

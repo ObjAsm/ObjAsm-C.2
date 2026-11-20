@@ -1920,7 +1920,7 @@ Method Application.Startup
   m2z WC.hbrBackground
   m2z WC.lpszMenuName
   c2m WC.lpszClassName, offset szDbgCtrCls, xax
-  invoke LoadImage, hInstance, $OfsCStr("ICON_APP"), IMAGE_ICON, 0, 0, LR_LOADREALSIZE
+  invoke LoadImage, hInstance, $OfsCStr("ICON_APP"), IMAGE_ICON, 0, 0, LR_VGACOLOR
   mov WC.hIcon, xax
   mov WC.hCursor, $invoke(LoadCursor, 0, IDC_ARROW)
   m2z WC.hIconSm

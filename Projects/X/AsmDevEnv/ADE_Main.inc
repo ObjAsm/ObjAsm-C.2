@@ -426,6 +426,8 @@ Object EditorView, ADE_EditorViewID, Window
   RedefineMethod    Done
   StaticMethod      GetCodeData,          DWORD
   RedefineMethod    Init,                 POINTER, PRECT, $ObjPtr(EditorResources)
+  RedefineMethod    OnLButtonUp,          WPARAM, LPARAM
+  RedefineMethod    OnMouseMove,          WPARAM, LPARAM
   RedefineMethod    OnSize,               WPARAM, LPARAM
   StaticMethod      ScrollCaretInViewBottom
   StaticMethod      ScrollCaretInViewLeft
@@ -456,8 +458,6 @@ Object EditorView, ADE_EditorViewID, Window
   StaticEvent       OnKillFocus,          WM_KILLFOCUS
   StaticEvent       OnLButtonDblClk,      WM_LBUTTONDBLCLK
   StaticEvent       OnLButtonDown,        WM_LBUTTONDOWN
-  StaticEvent       OnLButtonUp,          WM_LBUTTONUP
-  StaticEvent       OnMouseMove,          WM_MOUSEMOVE
   StaticEvent       OnMouseWheel,         WM_MOUSEWHEEL
   StaticEvent       OnMouseHWheel,        WM_MOUSEHWHEEL
   StaticEvent       OnPaint,              WM_PAINT
@@ -756,6 +756,8 @@ Object ProjectManager, ADE_ProjectManagerID, Window
   StaticMethod      GetNextFileItem,      HTREEITEM
   StaticMethod      GroupsCollapse
   StaticMethod      GroupsExpandRestore,  HTREEITEM
+  RedefineMethod    OnLButtonUp,          WPARAM, LPARAM
+  RedefineMethod    OnMouseMove,          WPARAM, LPARAM
   StaticMethod      ProjectCreateNew
   StaticMethod      ProjectLoadFrom,      PSTRING
   StaticMethod      ProjectSave
@@ -766,8 +768,6 @@ Object ProjectManager, ADE_ProjectManagerID, Window
 
   VirtualEvent      OnContextMenu,        WM_CONTEXTMENU
   VirtualEvent      OnCreate,             WM_CREATE
-  VirtualEvent      OnLButtonUp,          WM_LBUTTONUP
-  VirtualEvent      OnMouseMove,          WM_MOUSEMOVE
   VirtualEvent      OnNotify,             WM_NOTIFY
   VirtualEvent      OnPaint,              WM_PAINT
 

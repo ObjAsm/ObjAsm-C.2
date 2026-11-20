@@ -1660,16 +1660,38 @@ Method ChartWnd.OnButtonDown, uses xsi, wParam:WPARAM, lParam:LPARAM
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
-; Method:     ChartWnd.OnButtonUp
-; Purpose:    Event procedure for WM_LBUTTONUP and WM_RBUTTONUP messages.
+; Method:     ChartWnd.OnLButtonUp
+; Purpose:    Event procedure for WM_LBUTTONUP messages.
 ; Arguments:  Arg1: First message parameter.
 ;             Arg2: Second message parameter.
 ; Return:     eax = Zero if handled.
 
-Method ChartWnd.OnButtonUp,, wParam:WPARAM, lParam:LPARAM
+Method ChartWnd.OnLButtonUp, uses xsi, wParam:WPARAM, lParam:LPARAM
+  ;DbgText "ChartWnd.OnLButtonUp"
+  SetObject xsi
+  ACall xsi.OnLButtonUp, wParam, lParam  
+
+  .ifBitClr wParam, MK_LBUTTON
+    .ifBitClr wParam, MK_RBUTTON
+      m2m [xsi].sbPrvButtonDownOn, [xsi].sbButtonDownOn, eax
+      mov [xsi].sbButtonDownOn, CHT_ID_NONE
+      invoke ReleaseCapture
+    .endif
+  .endif
+  xor eax, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     ChartWnd.OnRButtonUp
+; Purpose:    Event procedure for WM_RBUTTONUP messages.
+; Arguments:  Arg1: First message parameter.
+;             Arg2: Second message parameter.
+; Return:     eax = Zero if handled.
+
+Method ChartWnd.OnRButtonUp,, wParam:WPARAM, lParam:LPARAM
   ;DbgText "ChartWnd.OnLButtonUp"
   SetObject xcx
-
+  
   .ifBitClr wParam, MK_LBUTTON
     .ifBitClr wParam, MK_RBUTTON
       m2m [xcx].sbPrvButtonDownOn, [xcx].sbButtonDownOn, eax
@@ -1942,6 +1964,7 @@ Method ChartWnd.OnMouseMove, uses xbx xdi xsi, wParam:WPARAM, lParam:LPARAM
 
   ;DbgText "ChartWnd.OnMouseMove"
   SetObject xsi
+  ACall xsi.OnMouseMove, wParam, lParam
 
   ;Eliminate sprious WM_MOUSEMOVE messages
   ;https://devblogs.microsoft.com/oldnewthing/20031001-00/?p=42343

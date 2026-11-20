@@ -1,10 +1,27 @@
 ; ==================================================================================================
 ; Title:      ConsoleApp.inc
 ; Author:     G. Friedrich
-; Version:    C.1.3
+; Version:    C.1.5
 ; Purpose:    ObjAsm support of ConsoleApp objects.
 ; Link:       https://learn.microsoft.com/en-us/windows/console/creating-a-pseudoconsole-session
-; Notes:      Version C.1.0, April 2024
+; Notes:      Version C.1.5, November 2026
+;               - StartSpinner: the timer calls a callback procedure with the signature the OS
+;                 expects instead of the method itself. WAITORTIMERCALLBACK has two parameters
+;                 and is a stdcall in 32 bit, where the callee removes them from the stack: a
+;                 method, which knows only its pSelf, returned with 4 bytes too few and damaged
+;                 the stack of the thread pool thread. Crashed in 32 bit only.
+;               - Done/StopSpinner: the timer queue is only addressed if there is one. A timer
+;                 queue is an ntdll object and its HANDLE is a pointer, so DeleteTimerQueueEx
+;                 doesn't reject INVALID_HANDLE_VALUE, it dereferences it and faults.
+;               - Init: a failed CreateTimerQueue is stored as INVALID_HANDLE_VALUE, so the
+;                 "no timer queue" state has one single value.
+;             Version C.1.4, November 2026
+;               - Init: pe32.dwSize now matches the structure the build uses. With the size of
+;                 the WIDE version an ANSI build failed Process32First, so no host was ever
+;                 detected and all CAF_HOST_xxx flags stayed clear.
+;               - Init: the process names are compared in the string type of the build.
+;               - ClearScreen: the cell count is calculated with a 32 bit multiplication.
+;             Version C.1.0, April 2024
 ;               - Initial release.
 ;             Version C.1.1, June 2025
 ;               - PrintLn bug corrected by HSE.
@@ -47,26 +64,26 @@ Object ConsoleApp, ConsoleAppID, Streamable
   VirtualMethod     SetIcon,          HICON
   VirtualMethod     SetProgressBar,   DWORD, DWORD, DWORD, DWORD
   VirtualMethod     ShowCursor
-  VirtualMethod     SpinnerProc
+  VirtualMethod     SpinnerProc,      DWORD
   VirtualMethod     StartSpinner
   VirtualMethod     StopSpinner
   VirtualMethod     Write,            PSTRING
   VirtualMethod     WriteLn,          PSTRING
 
-  DefineVariable    dFlags,           DWORD,    0
+  DefineVariable    dFlags,           DWORD,    0                     ; CAF_xxx
   DefineVariable    hError,           HANDLE,   INVALID_HANDLE_VALUE
   DefineVariable    hInput,           HANDLE,   INVALID_HANDLE_VALUE
-  DefineVariable    hOutput,          HANDLE,   INVALID_HANDLE_VALUE  ;Follows redirection; used by Print(Ln)
-  DefineVariable    hConsole,         HANDLE,   INVALID_HANDLE_VALUE  ;Physical console; used by Write(Ln) etc.
+  DefineVariable    hOutput,          HANDLE,   INVALID_HANDLE_VALUE  ; Follows redirection; used by Print(Ln)
+  DefineVariable    hConsole,         HANDLE,   INVALID_HANDLE_VALUE  ; Physical console; used by Write(Ln) etc.
   DefineVariable    dInputMode,       DWORD,    0
   DefineVariable    dOutputMode,      DWORD,    0
   DefineVariable    hTimerQueue,      HANDLE,   INVALID_HANDLE_VALUE
   DefineVariable    hSpinnerTimer,    HANDLE,   INVALID_HANDLE_VALUE
-  DefineVariable    dSpinnerStep,     DWORD,    0       ;0..3
-  DefineVariable    dSpinnerWaitTime, DWORD,    150     ;ms
+  DefineVariable    dSpinnerStep,     DWORD,    0       ; 0..3
+  DefineVariable    dSpinnerWaitTime, DWORD,    150     ; ms
   DefineVariable    SpinnerPosition,  POINT,    {0, 0}
   DefineVariable    cSpinnerPosChar,  CHR,      ' '
-  DefineVariable    pSetConsoleIcon,  POINTER,  NULL    ;SetConsoleIcon API proc
+  DefineVariable    pSetConsoleIcon,  POINTER,  NULL    ; SetConsoleIcon API proc
 ObjectEnd
 
 
@@ -515,10 +532,14 @@ Method ConsoleApp.ClearScreen, uses xsi
     .else
       invoke GetConsoleScreenBufferInfo, [xsi].hConsole, addr csbi
       .if eax != 0
+        ; Both are WORDs, so "mul csbi.dwSize.Y" would be a 16 bit multiplication: the result
+        ; lands in DX:AX and everything above 65535 cells is lost. A console buffer of 200
+        ; columns and 9000 lines has 1.8 million of them and only a fraction would be cleared.
         movzx eax, csbi.dwSize.X
-        mul csbi.dwSize.Y
+        movzx ecx, csbi.dwSize.Y
+        imul eax, ecx
         mov dCharCellCount, eax
-    
+
         invoke FillConsoleOutputCharacter, [xsi].hConsole, ' ', dCharCellCount, \
                                            COORD ptr 0, addr dCharsWritten
         invoke FillConsoleOutputAttribute, [xsi].hConsole, csbi.wAttributes, dCharCellCount, \
@@ -541,13 +562,20 @@ Method ConsoleApp.Done, uses xsi
     OCall xsi.StopSpinner
   .endif
 
-  ;Delete the timer queue and wait for all callbacks to finish before closing handles.
-  ;INVALID_HANDLE_VALUE makes DeleteTimerQueueEx block until pending callbacks return.
-  invoke DeleteTimerQueueEx, [xsi].hTimerQueue, INVALID_HANDLE_VALUE
-  mov [xsi].hTimerQueue, INVALID_HANDLE_VALUE
+  ; Delete the timer queue and wait for all callbacks to finish before closing handles.
+  ; INVALID_HANDLE_VALUE as the second argument makes DeleteTimerQueueEx block until pending
+  ; callbacks return.
+  ; The first argument is checked, because a timer queue is an object of ntdll and its HANDLE is
+  ; a pointer into user space, not a kernel handle. DeleteTimerQueueEx therefore cannot reject a
+  ; bad value, it simply dereferences it: INVALID_HANDLE_VALUE faults. That is the state of the
+  ; variable when Init was never executed and when Done runs a second time.
+  .if [xsi].hTimerQueue != INVALID_HANDLE_VALUE
+    invoke DeleteTimerQueueEx, [xsi].hTimerQueue, INVALID_HANDLE_VALUE
+    mov [xsi].hTimerQueue, INVALID_HANDLE_VALUE
+  .endif
 
-  ;Close hConsole only if it was separately opened (stdout was redirected).
-  ;When not redirected hConsole == hOutput and must not be closed twice.
+  ; Close hConsole only if it was separately opened (stdout was redirected).
+  ; When not redirected hConsole == hOutput and must not be closed twice.
   mov xcx, [xsi].hConsole
   .if xcx != [xsi].hOutput && xcx != INVALID_HANDLE_VALUE
     invoke CloseHandle, xcx
@@ -620,7 +648,14 @@ Method ConsoleApp.GetInputChar, uses xsi
 
   SetObject xsi
   .repeat
+    m2z dRecCnt
     invoke ReadConsoleInput, [xsi].hInput, addr InpRec, 1, addr dRecCnt
+    .if eax == 0 || dRecCnt == 0
+      xor eax, eax                                      ; No console input: no character
+      xor ecx, ecx
+      xor edx, edx
+      ret
+    .endif
     movzx edx, WORD ptr InpRec.EventType
   .until (edx == KEY_EVENT) && (InpRec.Event_.KeyEvent.bKeyDown != 0)
   movzx eax, CHRW ptr InpRec.Event_.KeyEvent.uChar.UnicodeChar
@@ -664,7 +699,7 @@ Method ConsoleApp.HideCursor
   local cci:CONSOLE_CURSOR_INFO
 
   SetObject xax
-  mov cci.dwSize, 25                                    ;Cursor fill percentage (1-100)
+  mov cci.dwSize, 25                                    ; Cursor fill percentage (1-100)
   mov cci.bVisible, FALSE
   lea xdx, cci
   invoke SetConsoleCursorInfo, [xax].hConsole, xdx
@@ -719,7 +754,13 @@ Method ConsoleApp.Init, uses xsi, pOwner:POINTER
     BitSet [xsi].dFlags, CAF_INTERACTIVE
   .endif
 
-  mov [xsi].hTimerQueue, $invoke(CreateTimerQueue)
+  ; A failed CreateTimerQueue returns NULL, which is as unusable as INVALID_HANDLE_VALUE and
+  ; just as fatal to dereference. Both become the one value everything else tests against.
+  invoke CreateTimerQueue
+  .if xax == NULL
+    mov xax, INVALID_HANDLE_VALUE
+  .endif
+  mov [xsi].hTimerQueue, xax
 
   ; --- Host detection ---
 
@@ -743,7 +784,10 @@ Method ConsoleApp.Init, uses xsi, pOwner:POINTER
   invoke CreateToolhelp32Snapshot, TH32CS_SNAPPROCESS, 0
   .if xax != INVALID_HANDLE_VALUE
     mov hSnapshot, xax
-    mov pe32.dwSize, sizeof PROCESSENTRY32W
+    ; The size has to be the one of the structure this build uses. Process32First rejects
+    ; anything else with ERROR_BAD_LENGTH, and the host detection below would silently find
+    ; nothing at all.
+    mov pe32.dwSize, sizeof PROCESSENTRY32_
 
     invoke Process32First_, hSnapshot, addr pe32
     .while eax != 0
@@ -761,19 +805,19 @@ Method ConsoleApp.Init, uses xsi, pOwner:POINTER
       .while eax != 0
         mov eax, pe32.th32ProcessID
         .if eax == dParentPID
-          invoke StrIComp, addr pe32.szExeFile, $OfsCStrW("cmd.exe")
+          invoke StrIComp, addr pe32.szExeFile, $OfsCStr("cmd.exe")
           .if eax == 0
             BitSet [xsi].dFlags, CAF_HOST_CMD
           .endif
-          invoke StrIComp, addr pe32.szExeFile, $OfsCStrW("powershell.exe")
+          invoke StrIComp, addr pe32.szExeFile, $OfsCStr("powershell.exe")
           .if eax == 0
             BitSet [xsi].dFlags, CAF_HOST_PS
           .endif
-          invoke StrIComp, addr pe32.szExeFile, $OfsCStrW("pwsh.exe")
+          invoke StrIComp, addr pe32.szExeFile, $OfsCStr("pwsh.exe")
           .if eax == 0
             BitSet [xsi].dFlags, CAF_HOST_PS
           .endif
-          invoke StrIComp, addr pe32.szExeFile, $OfsCStrW("explorer.exe")
+          invoke StrIComp, addr pe32.szExeFile, $OfsCStr("explorer.exe")
           .if eax == 0
             BitSet [xsi].dFlags, CAF_HOST_EXPLORER
           .endif
@@ -785,7 +829,7 @@ Method ConsoleApp.Init, uses xsi, pOwner:POINTER
 
     invoke CloseHandle, hSnapshot
   .endif
-  
+
   invoke GetConsoleProcessList, addr dPIDs, lengthof(dPIDs)
   .if eax <= 1
     ; Only one process attached = we own the console = window will close on exit
@@ -946,7 +990,7 @@ Method ConsoleApp.ShowCursor
   local cci:CONSOLE_CURSOR_INFO
 
   SetObject xax
-  mov cci.dwSize, 25                                    ;Cursor fill percentage (1-100)
+  mov cci.dwSize, 25                                    ; Cursor fill percentage (1-100)
   mov cci.bVisible, TRUE
   lea xdx, cci
   invoke SetConsoleCursorInfo, [xax].hConsole, xdx
@@ -955,23 +999,25 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     ConsoleApp.SpinnerProc
 ; Purpose:    Spinner timer procedure.
-; Arguments:  None.
+; Arguments:  Arg1: Timer or Wait fired flag.
 ; Return:     Nothing.
 
-Method ConsoleApp.SpinnerProc, uses xsi
+Method ConsoleApp.SpinnerProc, uses xsi, dTimerOrWaitFired:DWORD
+  ANNOTATION use:dTimerOrWaitFired
+
   local dCharsWritten:DWORD, cBuffer:CHR
 
   SetObject xsi
   OCall xsi.SetCursorPos, [xsi].SpinnerPosition.x, [xsi].SpinnerPosition.y
   mov eax, [xsi].dSpinnerStep
   .if eax == 0
-    mov CHR ptr cBuffer, '|'     ;7C
+    mov CHR ptr cBuffer, '|'     ; 7C
   .elseif eax == 1
-    mov CHR ptr cBuffer, '/'     ;2F
+    mov CHR ptr cBuffer, '/'     ; 2F
   .elseif eax == 2
-    mov CHR ptr cBuffer, '-'     ;2D
+    mov CHR ptr cBuffer, '-'     ; 2D
   .else
-    mov CHR ptr cBuffer, '\'     ;5C
+    mov CHR ptr cBuffer, '\'     ; 5C
   .endif
   inc eax
   and eax, 3
@@ -1016,8 +1062,12 @@ Method ConsoleApp.StopSpinner, uses xsi
   local dCharsWritten:DWORD, coord:COORD
 
   SetObject xsi
-  invoke DeleteTimerQueueTimer, [xsi].hTimerQueue, [xsi].hSpinnerTimer, INVALID_HANDLE_VALUE
-  mov [xsi].hSpinnerTimer, INVALID_HANDLE_VALUE
+  ; Same reason as in Done: both are pointers to ntdll objects. Stopping a spinner that was
+  ; never started would fault instead of doing nothing.
+  .if [xsi].hTimerQueue != INVALID_HANDLE_VALUE && [xsi].hSpinnerTimer != INVALID_HANDLE_VALUE
+    invoke DeleteTimerQueueTimer, [xsi].hTimerQueue, [xsi].hSpinnerTimer, INVALID_HANDLE_VALUE
+    mov [xsi].hSpinnerTimer, INVALID_HANDLE_VALUE
+  .endif
   mov eax, [xsi].SpinnerPosition.x
   mov ecx, [xsi].SpinnerPosition.y
   mov coord.X, ax

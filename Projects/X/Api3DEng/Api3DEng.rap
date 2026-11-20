@@ -188,7 +188,7 @@ MilestoneOnTime=2
 MilestoneOnDate=0
 MilestoneOnDateWhen=1
 MilestoneOnDateStatus=0
-MilestoneOnDateDate=6
+MilestoneOnDateDate=19
 MilestoneOnDateTimeYear=2003
 MilestoneOnDateTimeMonth=12
 MilestoneOnDateTimeDate=21
@@ -223,7 +223,7 @@ ProductVer4Range=0
 7=00FFFFFF
 
 [Size]
-2=0,0,1914,602,15763
+2=0,0,1914,602,12758
 3=0,0,0,0,229
 1=453,0,453,706,603
 4=0,0,0,0,467
@@ -264,8 +264,8 @@ ProductVer4Range=0
 39=0,0,0,0,4049
 43=0,0,1457,902,647
 48=0,0,0,0,2213
-41=0,0,1524,627,13562
-45=0,0,0,0,9631
+41=0,0,1524,627,14178
+45=0,0,0,0,10395
 49=0,0,0,0,13305
 50=0,0,0,0,5939
 47=0,0,0,0,254
@@ -294,16 +294,16 @@ ProductVer4Range=0
 9=
 
 [Find]
-1="Method Collection.GetItem,, pStream:$ObjPtr(Stream), pDeserInfo:PDESER_INFO"
-2="Wrong Stream wordsize"
-3="pVectron"
-4="pIconImageList"
-5="ImageList_Create"
-6="hEventWorkInit1"
-7="CreateEvent"
-8="StrSize"
-9="üVectron"
-10="CreateGeoSphere"
+1="GeoSphere"
+2="Method Collection.GetItem,, pStream:$ObjPtr(Stream), pDeserInfo:PDESER_INFO"
+3="Wrong Stream wordsize"
+4="pVectron"
+5="pIconImageList"
+6="ImageList_Create"
+7="hEventWorkInit1"
+8="CreateEvent"
+9="StrSize"
+10="üVectron"
 [Collapse]
 2=,
 1=
@@ -346,7 +346,7 @@ ProductVer4Range=0
 43=
 48=
 41=
-45=
+45=,
 49=,
 50=,
 47=
@@ -364,7 +364,7 @@ ProductVer4Range=0
 [BreakPoint]
 0=
 [AutoLoad]
-AutoLoad=1,32
+AutoLoad=1,2,41,45
 [RADebugBP]
 2=
 50=
@@ -407,6 +407,6 @@ AutoLoad=1,32
 20=
 15=
 [PTimer]
-PTimer=2465530409
+PTimer=2468038410
 [GroupExpand]
 GroupExpand=1,1,1,0,0,1,1,0
