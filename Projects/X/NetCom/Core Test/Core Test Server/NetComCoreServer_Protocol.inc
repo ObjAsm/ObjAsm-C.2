@@ -10,7 +10,10 @@ SRVPROTDATA struc
   pNextIOData   POINTER   ?
 SRVPROTDATA ends
 
+DEFAULT_SERVER_LISTENING_PORT equ $htons(25773)          ; Port used by the Core Test client
+
 Object NetComCoreServerProtocol,, NetComProtocol
+  RedefineVariable ListeningAddr,     {AF_INETX, DEFAULT_SERVER_LISTENING_PORT}
   RedefineMethod  Allocate,           $ObjPtr(NetComConnection)
   RedefineMethod  IsDataComplete?,    $ObjPtr(NetComConnection)
   RedefineMethod  OnAccepted,         $ObjPtr(NetComConnection)

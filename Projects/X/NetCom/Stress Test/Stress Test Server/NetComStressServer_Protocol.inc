@@ -51,7 +51,10 @@ SRVPROTDATA ends
 ;             - Connection acceptance may be conditionally rejected using a blacklist.
 ;             - All protocol state is released when the connection is closed.
 
+DEFAULT_SERVER_LISTENING_PORT equ $htons(25773)          ; Port used by the Stress Test client
+
 Object NetComStressServerProtocol,, NetComProtocol
+  RedefineVariable ListeningAddr,     {AF_INETX, DEFAULT_SERVER_LISTENING_PORT}
   ;A transmission (screenshot, up to about 33 MB for a 4K screen) is processed only when it is
   ;complete, so the receive limit must hold a whole one (the default of 1 MB aborted every one)
   RedefineVariable dMaxRcvBuffered,   64*1024*1024
