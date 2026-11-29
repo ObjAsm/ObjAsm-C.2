@@ -1,0 +1,316 @@
+; ==================================================================================================
+; Title:      TLS_Context.inc
+; Author:     Kai Liebenau
+; Version:    C.2.4
+; Purpose:    ObjAsm TLS/SSL encryption support for the NetCom framework.
+;             Defines TLS state constants, search type constants, error codes, and the abstract
+;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
+; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
+;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
+; Notes:      This file requires the NetCom framework objects to be loaded.
+;             Version C.2.4
+;               - Error messages translated to English.
+;             Version C.2.3
+;               - bCloseNotifyReceived (set by Decrypt on the peer's close_notify, TLS half-close),
+;                 new error code TLS_SHUTDOWN_FAILED.
+;             Version C.2.2
+;               - New error code TLS_TRUNCATED (peer FIN without close_notify).
+;             Version C.2.1
+;               - bHandshakeDone moved here from TLS_SChannelContext (NetComSupervisor handshake
+;                 timeout), new error code TLS_HANDSHAKE_TIMEOUT.
+;             Version C.1.0
+;               - Initial release.
+; ==================================================================================================
+
+
+; ==================================================================================================
+;    TLS State Constants
+; ==================================================================================================
+
+TLS_STATE_NONE              equ   0         ;No TLS activity
+TLS_STATE_HANDSHAKE         equ   1         ;TLS handshake in progress
+TLS_STATE_DATA              equ   2         ;TLS session established, data transfer active
+TLS_STATE_SHUTDOWN          equ   3         ;TLS shutdown in progress
+TLS_STATE_ERROR             equ   4         ;TLS error state, connection must be closed
+
+
+; ==================================================================================================
+;    TLS Certificate Search Type Constants
+; ==================================================================================================
+
+TLS_SEARCH_BY_SUBJECT       equ   1         ;Search certificate by subject name
+TLS_SEARCH_BY_SERIAL        equ   2         ;Search certificate by serial number
+TLS_SEARCH_BY_THUMBPRINT    equ   3         ;Search certificate by thumbprint (SHA-1 hash)
+
+
+; ==================================================================================================
+;    TLS Error Codes
+; ==================================================================================================
+
+ERROR_BASE = 111111130
+AddErrMsg TLS_CREDENTIAL_ERROR,           "TLS credential initialization failed"
+AddErrMsg TLS_HANDSHAKE_FAILED,           "TLS handshake failed"
+AddErrMsg TLS_ENCRYPT_ERROR,              "TLS encryption failed"
+AddErrMsg TLS_DECRYPT_ERROR,              "TLS decryption failed"
+AddErrMsg TLS_CERTIFICATE_INVALID,        "TLS certificate invalid"
+AddErrMsg TLS_CLIENT_CERT_REQUIRED,       "Client certificate requested by the server, no provider set"
+AddErrMsg TLS_CLIENT_CERT_NOT_PROVIDED,   "Client certificate provider returned no certificate"
+AddErrMsg TLS_SERVER_CERT_REQUIRED,       "Server certificate provider not set"
+AddErrMsg TLS_SERVER_CERT_NOT_PROVIDED,   "Server certificate provider returned no certificate"
+AddErrMsg TLS_SERVER_CERT_NO_PRIVATE_KEY, "Server certificate without private key"
+AddErrMsg TLS_BUFFER_ALLOC_FAILED,        "TLS buffer allocation failed"
+AddErrMsg TLS_CONFIG_DURING_HANDSHAKE,    "TLS configuration change not allowed during an active handshake"
+AddErrMsg TLS_HANDSHAKE_TIMEOUT,          "TLS handshake timeout"
+AddErrMsg TLS_TRUNCATED,                  "TLS connection ended by the peer without close_notify"
+AddErrMsg TLS_SHUTDOWN_FAILED,            "TLS shutdown failed, no close_notify sent"
+
+
+; ==================================================================================================
+;    SChannel Protocol Version Constants (Windows SDK)
+; ==================================================================================================
+
+ifndef SP_PROT_TLS1_2_CLIENT
+  SP_PROT_TLS1_2_CLIENT     equ   00000800h
+endif
+ifndef SP_PROT_TLS1_2_SERVER
+  SP_PROT_TLS1_2_SERVER     equ   00000400h
+endif
+ifndef SP_PROT_TLS1_2
+  SP_PROT_TLS1_2            equ   SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_2_SERVER
+endif
+ifndef SP_PROT_TLS1_3_CLIENT
+  SP_PROT_TLS1_3_CLIENT     equ   00002000h
+endif
+ifndef SP_PROT_TLS1_3_SERVER
+  SP_PROT_TLS1_3_SERVER     equ   00001000h
+endif
+ifndef SP_PROT_TLS1_3
+  SP_PROT_TLS1_3            equ   SP_PROT_TLS1_3_CLIENT or SP_PROT_TLS1_3_SERVER
+endif
+
+
+; ==================================================================================================
+;    TLS_Context Object Definition
+; ==================================================================================================
+
+; --------------------------------------------------------------------------------------------------
+; Object:     TLS_Context
+; Purpose:    Abstract base class for TLS operations per connection.
+;             Defines the interface through which NetComConnection polymorphically performs
+;             TLS operations. Derived classes (e.g. TLS_SChannelContext) implement the
+;             concrete behavior.
+; Notes:      Virtual abstract methods must be overridden by derived classes.
+;             Configuration methods (SetAllowedProtocols, SetAllowedCipherSuites) enforce
+;             protection: they return an error if called while a handshake is active.
+
+Object TLS_Context, TLS_ContextID, Primer
+  ; --- Abstract methods (must be implemented by derived classes) ---
+  VirtualAbstract   Encrypt,              POINTER, DWORD, POINTER, POINTER
+                                          ; pPlaintext, dPlaintextSize, ppEncrypted, pdEncryptedSize
+  VirtualAbstract   Decrypt,              POINTER, DWORD, POINTER, POINTER
+                                          ; pCiphertext, dCiphertextSize, ppPlaintext, pdPlaintextSize
+  VirtualAbstract   ProcessHandshakeData, POINTER, DWORD, POINTER
+                                          ; pData, dDataSize, pConnection
+  VirtualAbstract   StartClientHandshake, POINTER
+                                          ; pConnection
+  VirtualAbstract   StartServerHandshake, POINTER
+                                          ; pConnection
+  VirtualAbstract   Shutdown,             POINTER
+                                          ; pConnection
+  VirtualAbstract   GetState              ; Return in eax: TLS_STATE_xxx
+
+  ; --- Concrete virtual methods (configuration & query) ---
+  VirtualMethod     SetCertValidator,       POINTER       ; pTLS_CertValidator
+  VirtualMethod     SetClientCertProvider,  POINTER       ; pTLS_ClientCertProvider
+  VirtualMethod     SetServerCertProvider,  POINTER       ; pTLS_ServerCertProvider
+  VirtualMethod     SetAllowedProtocols,    DWORD         ; dProtocolBitmask
+  VirtualMethod     SetAllowedCipherSuites, POINTER, DWORD  ; pAlgIDArray, dCount
+  VirtualMethod     SetTargetName,          POINTER       ; pszTargetName (ANSI, for SNI + cert validation)
+  VirtualMethod     SetVerifyServerName,    DWORD         ; TRUE/FALSE
+  VirtualMethod     SetMutualAuth,          DWORD         ; TRUE/FALSE (server: request + require client cert)
+  VirtualMethod     GetNegotiatedProtocol                 ; Return in eax
+  VirtualMethod     GetNegotiatedCipherSuite              ; Return in eax
+
+  ; --- Instance variables ---
+  DefineVariable    pCertValidator,       POINTER,  NULL
+  DefineVariable    pClientCertProvider,  POINTER,  NULL
+  DefineVariable    pServerCertProvider,  POINTER,  NULL
+  DefineVariable    dAllowedProtocols,    DWORD,    SP_PROT_TLS1_2 or SP_PROT_TLS1_3
+  DefineVariable    pAllowedCipherSuites, POINTER,  NULL
+  DefineVariable    dCipherSuiteCount,    DWORD,    0
+  DefineVariable    dMaxMessageSize,      DWORD,    0     ;Max plaintext bytes per TLS record (set after handshake)
+  DefineVariable    pTargetName,          POINTER,  NULL  ;Server hostname for SNI (ANSI, owned via StrNewA)
+  DefineVariable    bVerifyServerName,    DWORD,    TRUE  ;Validate cert CN/SAN against pTargetName
+  DefineVariable    bMutualAuth,          DWORD,    FALSE ;Server: request and require a client certificate
+  DefineVariable    bHandshakeDone,       DWORD,    FALSE ;TRUE after the first completed handshake
+  DefineVariable    bCloseNotifyReceived, DWORD,    FALSE ;TRUE after the peer's close_notify
+
+  ; Reassembly buffer (managed by derived class, accessed by NetComConnection)
+  DefineVariable    pReassemblyBuffer,    POINTER,  NULL
+  DefineVariable    dReassemblyCapacity,  DWORD,    0
+  DefineVariable    dReassemblyUsed,      DWORD,    0
+  DefineVariable    pDeferredExtra,       POINTER,  NULL  ;Deferred EXTRA shift pointer (set by Decrypt)
+ObjectEnd
+
+
+; ==================================================================================================
+
+if IMPLEMENT
+
+; ==================================================================================================
+;    TLS_Context implementation
+; ==================================================================================================
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetCertValidator
+; Purpose:    Sets the certificate validator instance used for peer certificate validation.
+; Arguments:  Arg1: -> TLS_CertValidator instance (or NULL to clear).
+; Return:     Nothing.
+
+Method TLS_Context.SetCertValidator, uses xsi, pValidator:POINTER
+  SetObject xsi
+  m2m [xsi].pCertValidator, pValidator, xax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetClientCertProvider
+; Purpose:    Sets the client certificate provider instance used for mutual authentication.
+; Arguments:  Arg1: -> TLS_ClientCertProvider instance (or NULL to clear).
+; Return:     Nothing.
+
+Method TLS_Context.SetClientCertProvider, uses xsi, pProvider:POINTER
+  SetObject xsi
+  m2m [xsi].pClientCertProvider, pProvider, xax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetServerCertProvider
+; Purpose:    Sets the server certificate provider instance used for server-side TLS.
+; Arguments:  Arg1: -> TLS_ServerCertProvider instance (or NULL to clear).
+; Return:     Nothing.
+
+Method TLS_Context.SetServerCertProvider, uses xsi, pProvider:POINTER
+  SetObject xsi
+  m2m [xsi].pServerCertProvider, pProvider, xax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetAllowedProtocols
+; Purpose:    Sets the allowed TLS protocol version bitmask.
+;             Returns an error if called while a handshake is in progress.
+; Arguments:  Arg1: Protocol bitmask (combination of SP_PROT_TLS1_x constants).
+; Return:     eax = OBJ_OK on success, TLS_CONFIG_DURING_HANDSHAKE if handshake active.
+
+Method TLS_Context.SetAllowedProtocols, uses xsi, dProtocolMask:DWORD
+  SetObject xsi
+  ; Check configuration protection: reject if handshake is active
+  OCall xsi.GetState
+  .if eax == TLS_STATE_HANDSHAKE
+    mov eax, TLS_CONFIG_DURING_HANDSHAKE
+  .else
+    m2m [xsi].dAllowedProtocols, dProtocolMask, eax
+    mov eax, OBJ_OK
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetAllowedCipherSuites
+; Purpose:    Sets the allowed cipher suite algorithm ID array.
+;             Returns an error if called while a handshake is in progress.
+; Arguments:  Arg1: -> ALG_ID array.
+;             Arg2: Number of elements in the array.
+; Return:     eax = OBJ_OK on success, TLS_CONFIG_DURING_HANDSHAKE if handshake active.
+
+Method TLS_Context.SetAllowedCipherSuites, uses xsi, pAlgIDs:POINTER, dCount:DWORD
+  SetObject xsi
+  ; Check configuration protection: reject if handshake is active
+  OCall xsi.GetState
+  .if eax == TLS_STATE_HANDSHAKE
+    mov eax, TLS_CONFIG_DURING_HANDSHAKE
+  .else
+    m2m [xsi].pAllowedCipherSuites, pAlgIDs, xax
+    m2m [xsi].dCipherSuiteCount, dCount, eax
+    mov eax, OBJ_OK
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.GetNegotiatedProtocol
+; Purpose:    Returns the negotiated TLS protocol version after a successful handshake.
+; Arguments:  None.
+; Return:     eax = Negotiated protocol version (0 if no handshake completed).
+; Note:       Derived classes should set a member variable with the negotiated value and
+;             override this method. Base implementation returns 0.
+
+Method TLS_Context.GetNegotiatedProtocol
+  xor eax, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.GetNegotiatedCipherSuite
+; Purpose:    Returns the negotiated cipher suite after a successful handshake.
+; Arguments:  None.
+; Return:     eax = Negotiated cipher suite ALG_ID (0 if no handshake completed).
+; Note:       Derived classes should set a member variable with the negotiated value and
+;             override this method. Base implementation returns 0.
+
+Method TLS_Context.GetNegotiatedCipherSuite
+  xor eax, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetTargetName
+; Purpose:    Sets the target server hostname for SNI (Server Name Indication) and
+;             certificate validation. The string is COPIED into owned memory (StrNewA).
+;             Previous value is freed via StrDispose.
+; Arguments:  Arg1: -> ANSI hostname string (or NULL to disable SNI).
+; Return:     Nothing.
+
+Method TLS_Context.SetTargetName, uses xsi, pszName:POINTER
+  SetObject xsi
+  ; Free previous
+  DbgStrA pszName
+  .if [xsi].pTargetName != NULL
+    invoke StrDispose, [xsi].pTargetName
+    mov [xsi].pTargetName, NULL
+  .endif
+  ; Copy new
+  .if pszName != NULL
+    invoke StrNewA, pszName
+    mov [xsi].pTargetName, xax
+    DbgStrA [xsi].pTargetName
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetVerifyServerName
+; Purpose:    Sets whether to verify server certificate CN/SAN against the target hostname.
+; Arguments:  Arg1: TRUE to verify, FALSE to skip hostname verification.
+; Return:     Nothing.
+
+Method TLS_Context.SetVerifyServerName, uses xsi, bVerify:DWORD
+  SetObject xsi
+  m2m [xsi].bVerifyServerName, bVerify, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.SetMutualAuth
+; Purpose:    Server side: request a client certificate during the handshake and require it.
+;             The client certificate is validated with TLS_CertValidator.ValidateClientEx. The
+;             default validator accepts every trusted client certificate with the client
+;             authentication EKU; restricting the clients is the job of an own validator.
+; Arguments:  Arg1: TRUE to require a client certificate, FALSE otherwise.
+; Return:     eax = OBJ_OK on success, TLS_CONFIG_DURING_HANDSHAKE if handshake active.
+
+Method TLS_Context.SetMutualAuth, uses xsi, bMutual:DWORD
+  SetObject xsi
+  OCall xsi.GetState
+  .if eax == TLS_STATE_HANDSHAKE
+    mov eax, TLS_CONFIG_DURING_HANDSHAKE
+  .else
+    m2m [xsi].bMutualAuth, bMutual, eax
+    mov eax, OBJ_OK
+  .endif
+MethodEnd
+
+endif
