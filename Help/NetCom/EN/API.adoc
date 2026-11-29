@@ -1,0 +1,705 @@
+= NetCom Framework — Developer Guide
+:toc:
+:toclevels: 3
+:sectnums:
+:revdate: 2026-11-29
+
+== Overview
+
+NetCom is an asynchronous TCP networking framework based on Windows I/O Completion
+Ports (IOCP). It supports both unencrypted and TLS-encrypted connections through a
+unified API. Encryption is largely transparent to the application developer.
+
+=== Architecture
+
+----
+┌─────────────┐       ┌──────────────────┐       ┌─────────────────┐
+│ Application │──────→│  NetComProtocol   │←──────│  NetComEngine   │
+│             │       │  (Event-Sink)     │       │  (IOCP Core)    │
+└─────────────┘       └──────────────────┘       └─────────────────┘
+                              │                          │
+                              ▼                          ▼
+                      ┌──────────────────┐       ┌─────────────────┐
+                      │ NetComConnection  │       │ NetComSupervisor│
+                      │ (per connection)  │       │ (Timeout/Cleanup│
+                      └──────────────────┘       └─────────────────┘
+----
+
+* *NetComEngine*: IOCP core, worker threads, connection/IOJob pools
+* *NetComConnection*: Represents one TCP session (socket, flags, TLS context)
+* *NetComProtocol*: Derived object containing your application logic
+* *NetComSupervisor*: Monitors inactivity, handshake, receive pause and TLS shutdown timeouts
+  and destroys finished connections
+
+The internal flows (worker, receive, send, destruction, supervisor) are shown in
+`Help/NetCom/EN/NetCom-Architecture.adoc`, chapter "Flow Diagrams".
+
+== Callback Model (Protocol Object)
+
+All notifications are delivered through virtual methods of your Protocol object.
+Protocol methods are *always called from an IOCP worker thread* (timeout notifications from
+the supervisor thread) — *never* from the UI thread — and always with the connection locked.
+
+=== Callback Order
+
+==== Without TLS
+----
+Setup:    OnConnected(connection)
+Traffic:  ProcessData(connection, size)  [repeated]
+Teardown: OnDisconnected(connection, direction, error)
+          OnClosed(connection)
+          Release(connection)
+----
+
+==== With TLS
+----
+Setup:    OnConnected(connection)
+          [TLS handshake — automatic]
+          OnHandshakeComplete(connection)
+Traffic:  ProcessData(connection, size)  [repeated, sees plaintext only]
+Teardown: OnDisconnected(connection, direction, error)
+          OnClosed(connection)
+          Release(connection)
+Error:    OnHandshakeFailed(connection, error)  [on handshake failure]
+----
+
+=== Important Difference: When Is Data Transmitted?
+
+[cols="1,2,2"]
+|===
+| | Without TLS | With TLS
+
+| Data is transmitted from
+| `OnConnected`
+| `OnHandshakeComplete`
+
+| `QueueSend` before that
+| Not applicable
+| Accepted and held back in `PendingSendChain`, then sent encrypted (in order) as soon
+  as the handshake has completed
+
+| Reason
+| TCP connection is immediately ready
+| TLS handshake must complete first
+|===
+
+NOTE: Application data is never sent unencrypted. `QueueSend` during the handshake is safe,
+but the data only leaves the host after `OnHandshakeComplete`. If the handshake fails, the
+held-back data is discarded. Protocols that must react to the server's first message should
+still start sending in `OnHandshakeComplete`.
+
+== Protocol Methods in Detail
+
+=== Allocate(pConnection)
+
+Called when a new connection object is created (`NetComConnection.Init`): for clients inside
+`ConnectTo`, for servers when the acceptor is prepared, i.e. *before* a client connects.
+Allocate per-connection resources here. For TLS connections, create, *initialize* and assign
+the `TLS_SChannelContext`.
+
+[source,asm]
+----
+Method MyProtocol.Allocate, uses xbx xsi, pConnection:$ObjPtr(NetComConnection)
+  SetObject xsi
+  mov xbx, pConnection
+
+  ; Allocate per-connection data (optional)
+  MemAlloc sizeof MY_CONNECTION_DATA
+  .if xax == NULL
+    mov eax, WSA_NOT_ENOUGH_MEMORY
+    ExitMethod
+  .endif
+  mov [xbx].$Obj(NetComConnection).pData, xax
+
+  ; Create TLS context (required for TLS connections)
+  New TLS_SChannelContext
+  .if xax == NULL
+    ; Fail closed: without a context the connection would run in plaintext. Release is not
+    ; called after a failed Allocate => free pData here.
+    MemFree [xbx].$Obj(NetComConnection).pData
+    mov [xbx].$Obj(NetComConnection).pData, NULL
+    mov eax, WSA_NOT_ENOUGH_MEMORY
+    ExitMethod
+  .endif
+  mov [xbx].$Obj(NetComConnection).pTLSContext, xax
+  OCall xax::TLS_SChannelContext.Init, xbx         ; MANDATORY (owner = connection)
+  xor eax, eax
+MethodEnd
+----
+
+*Return:* 0 on success, otherwise an error code. On failure `NetComConnection.Init` creates no
+socket and the connection is discarded; `Release` is not called.
+
+IMPORTANT: `New` only copies the object template. `TLS_SChannelContext.Init` sets the
+defaults, in particular the default certificate validator (`TLS_DefaultCertValidator`).
+Without `Init` every client handshake fails with `TLS_CERTIFICATE_INVALID` (111111134)
+although the SSPI handshake itself succeeded, because no validator is present.
+
+=== OnConfigureTLS(pConnection) [TLS only]
+
+Called synchronously before the TLS handshake starts. Return a pointer to a
+`TLS_Connection_Config` object that provides all TLS settings for this connection.
+
+[source,asm]
+----
+; Return: xax → TLS_Connection_Config or NULL (for defaults)
+Method MyProtocol.OnConfigureTLS,, pConnection:$ObjPtr(NetComConnection)
+  SetObject xcx
+  mov xax, [xcx].pTLSConfig
+MethodEnd
+----
+
+The config provides: hostname (SNI), allowed protocols, certificate validator,
+server/client certificate provider, cipher suites, hostname verification flag,
+mutual authentication flag (server).
+
+NOTE: A shared config can be used for multiple connections *only* if they all
+connect to the same target (same hostname/SNI). For different targets, create
+a separate config per connection.
+
+IMPORTANT: The config must stay alive as long as connections that used it exist. The
+TLS context references the cipher suite array, the validator and the certificate providers
+(no copies) and may still use them after the handshake started (server credentials are
+created when the ClientHello arrives, client credentials again when the server requests a
+client certificate). Destroy the config in `Protocol.Done`, not earlier.
+
+=== Release(pConnection)
+
+Counterpart to `Allocate`. Called when the connection is finally destroyed.
+Free all resources allocated in `Allocate` here, including the TLS context.
+
+[source,asm]
+----
+Method MyProtocol.Release, uses xbx, pConnection:$ObjPtr(NetComConnection)
+  mov xbx, pConnection
+  ; Free TLS context
+  mov xax, [xbx].$Obj(NetComConnection).pTLSContext
+  .if xax != NULL
+    mov [xbx].$Obj(NetComConnection).pTLSContext, NULL
+    Destroy xax
+  .endif
+  ; Free protocol data
+  .if [xbx].$Obj(NetComConnection).pData != NULL
+    MemFree [xbx].$Obj(NetComConnection).pData
+    mov [xbx].$Obj(NetComConnection).pData, NULL
+  .endif
+MethodEnd
+----
+
+=== OnConnected(pConnection)
+
+The TCP connection is established. With TLS, the handshake is already running.
+
+* *Without TLS:* You can send and receive immediately.
+* *With TLS:* The channel is not yet encrypted. Data passed to `QueueSend` now is held
+  back and transmitted after the handshake; usually you start the data exchange in
+  `OnHandshakeComplete`.
+
+=== OnHandshakeComplete(pConnection) [TLS only]
+
+TLS handshake completed and the peer certificate was validated. Data is now transmitted.
+Receiving is already active (started automatically during handshake setup).
+Called *once* per connection: a later TLS 1.2 renegotiation or a TLS 1.3 post-handshake
+message (e.g. NewSessionTicket) does not call it again.
+
+=== OnHandshakeFailed(pConnection, dError) [TLS only]
+
+The handshake failed or the peer certificate was rejected. `dError` is the original cause
+(`dLastError` of the TLS context): a SECURITY_STATUS (`SEC_E_xxx`), a certificate HRESULT
+(`CERT_E_xxx`, e.g. `800B010Fh` = name mismatch, `800B0109h` = untrusted root) or a
+`TLS_xxx` code (e.g. `TLS_SERVER_CERT_REQUIRED`). Afterwards `OnError` is called with
+`TLS_HANDSHAKE_FAILED` or `TLS_CERTIFICATE_INVALID` and the connection is disconnected.
+Log `dError` - it is the only place where the precise reason is visible.
+If the handshake cannot even be started (e.g. `AcquireCredentialsHandle` fails in
+`StartClientHandshake`), both callbacks receive the same `TLS_xxx` code
+(e.g. `TLS_CREDENTIAL_ERROR`). The same applies to `TLS_HANDSHAKE_TIMEOUT` (handshake not
+complete after `dHandshakeTimeout` = 15 s, supervisor) and `TLS_TRUNCATED` (the peer closed the
+connection during the handshake); the connection is then aborted.
+
+=== IsDataComplete?(pConnection, pIOJob)
+
+Called after each received data packet. Check whether a complete protocol message
+is available.
+
+*Return values:*
+
+* `0` — More data needed, keep receiving
+* Positive value — Byte count of one complete message
+* `ERROR_BAD_PROTOCOL` — Protocol error, connection will be terminated
+* `ERROR_USER_QUIT` — Client properly signed off
+
+IMPORTANT: For TLS connections, iterate the `PlaintextChain`, not the `RcvIOJobChain`:
+
+[source,asm]
+----
+mov xdx, pConnection
+.if [xdx].$Obj(NetComConnection).pTLSContext != NULL
+  lea xcx, [xdx].$Obj(NetComConnection).PlaintextChain
+.else
+  lea xcx, [xdx].$Obj(NetComConnection).RcvIOJobChain
+.endif
+; Iterate xcx (SDLL sentinel) to scan for message delimiter
+----
+
+IMPORTANT: In the `RcvIOJobChain` only IOJobs with `IOF_JOB_COMPLETED` in `wFlags` hold valid
+data. The scan must stop at the first IOJob without this flag (it belongs to a receive that is
+still pending). The `PlaintextChain` holds valid data only.
+
+If a message stays incomplete, the chain grows. The protocol's `dMaxRcvBuffered` (default 1 MB,
+0 = no limit) bounds it: when exceeded, `OnError(NCCN_RCV_LIMIT_EXCEEDED)` follows and the
+connection is aborted. Protocols with large messages set the limit to their largest message
+(`RedefineVariable dMaxRcvBuffered, 64*1024*1024`).
+
+=== ProcessData(pConnection, dSize)
+
+A complete message is available. `dSize` is the value returned by `IsDataComplete?`.
+
+*Return:* Number of processed bytes (will be removed from IOJob buffers).
+
+=== OnDisconnected(pConnection, dDirection, dError)
+
+The connection was logically disconnected. Delivered *asynchronously* in the worker thread.
+
+* `dDirection = SD_SEND` — Local disconnect (we initiated). With TLS this is also reported
+  after our close_notify exchange, even if `Disconnect` was called with `SD_BOTH`.
+* `dDirection = SD_RECEIVE` — Remote disconnect (peer sent FIN or close_notify)
+* `dDirection = SD_BOTH` — `Disconnect(SD_BOTH)` without an established TLS session, or `Close`
+* `dError` — 0 on success, WSA error code on failure, or `TLS_TRUNCATED`: the peer ended a TLS
+  connection with a FIN but without close_notify. The data it sent last can be missing. Many
+  peers skip close_notify (e.g. .NET `SslStream` without `ShutdownAsync`); a protocol that uses
+  the end of the connection as the end of a message must treat it as an error.
+  This also applies after our own close_notify (`Disconnect`): the peer's data is still
+  delivered until its close_notify (half-close), and a FIN without close_notify is
+  `TLS_TRUNCATED` then as well.
+* `dError = TLS_SHUTDOWN_FAILED` — our close_notify could not be generated or sent; the
+  connection was ended with a TCP FIN only.
+
+`OnDisconnected` is delivered exactly once per connection.
+
+=== OnClosed(pConnection)
+
+The socket has been closed. Delivered *after* `OnDisconnected`.
+
+=== OnError(pConnection, pIOJob, dError)
+
+An error occurred. Return value determines the action:
+
+* `PROT_CMD_NONE` — Do nothing
+* `PROT_CMD_DISCONNECT` — Disconnect
+* `PROT_CMD_CLOSE` — Close socket
+* `PROT_CMD_DESTROY` — Destroy connection (default of the base class)
+
+With `pIOJob = NULL` the connection reports an error without an IO operation (timeouts, receive
+limit, TLS errors such as `TLS_DECRYPT_ERROR`); it handles the error itself and ignores the
+return value. With `pConnection = NULL`, `StartListening` reports a listener error.
+
+=== OnSendQueueLow(pConnection)
+
+The send queue of the connection had reached `dSndHighWtrMrk` IOJobs (default 1024) and has now
+drained to `dSndLowWtrMrk` (default 512). Called once per cycle in a worker thread with the
+connection locked. Typical use: resume a paused source (proxy, see <<Flow Control and Limits>>).
+The base class does nothing.
+
+== Flow Control and Limits
+
+[cols="2,3"]
+|===
+| Means | Effect
+
+| IOJob buffer size (`NetComEngine.Init`, last parameter)
+| A WSARecv returns at most this many bytes, the water marks count IOJobs. Recommendation: MSS
+  (1460) for small messages, 16 KB for streaming/proxies, 16 KB + 1 KB for TLS (one TLS record
+  per IOJob).
+
+| `dSndHighWtrMrk` / `dSndLowWtrMrk` (per connection, e.g. set in `Allocate`)
+| When the send queue reaches the high-water mark, `OnSendQueueLow` follows once it has drained.
+  `QueueSend` itself does not limit.
+
+| `PauseReceive` / `ResumeReceive`
+| No new WSARecv, the peer is throttled by the TCP window. `Disconnect` lifts the pause. The
+  supervisor aborts after `dRcvPauseTimeout` (60 s, `NCCN_RCV_PAUSE_TIMEOUT`).
+
+| `dMaxRcvBuffered` (protocol)
+| Maximum unconsumed received data per connection (default 1 MB)
+|===
+
+Proxy pattern (SRPS): `ProcessData` forwards to the partner and calls `PauseReceive` on the
+source as soon as the partner's send queue reaches the high-water mark; the partner's
+`OnSendQueueLow` calls `ResumeReceive` on the source.
+
+WARNING: Unbounded sending without water marks can create tens of thousands of pending sends.
+A run with more than 100,000 pending sends ended in a bluescreen 0x133 in `afd.sys`.
+
+== Threading Rules
+
+=== All Callbacks Come from the Worker Thread
+
+[IMPORTANT]
+====
+Protocol callbacks are NOT called from the UI thread. If you need to update UI
+elements, use `PostMessage` to your main window.
+====
+
+*Correct pattern:*
+[source,asm]
+----
+Method MyProtocol.OnDisconnected, uses xbx xsi, pConnection:..., dDirection:..., dResult:...
+  SetObject xsi
+  mov xbx, [xsi].pOwner
+  invoke PostMessage, [xbx].$Obj(MyApp).hWnd, WM_USER_DISCONNECTED, 0, 0
+  ACall xsi.OnDisconnected, pConnection, dDirection, dResult
+MethodEnd
+----
+
+=== Connections in Application Threads
+
+The engine can destroy a connection at any time (peer reset, timeout) and hand its memory to a
+new connection. A stored pointer alone is therefore never safe: it can point to freed memory or
+to the connection to a *different* peer.
+
+[source,asm]
+----
+OCall Engine::NetComEngine.ConnectTo, pProtocol, addr RemoteAddr, addr LocalAddr
+mov pConnection, xax                        ; keep the pointer ...
+mov dConnectionId, edx                      ; ... together with the ID
+
+; application thread:
+OCall Engine::NetComEngine.AcquireConnection, pConnection, dConnectionId
+.if eax != FALSE                            ; still exists, now locked
+  OCall pConnection::NetComConnection.QueueSend, pData, dSize
+  OCall Engine::NetComEngine.ReleaseConnection, pConnection
+.endif
+----
+
+Do not block for long between Acquire and Release: the worker of this connection waits that
+long. In callbacks the connection is already locked; work on it directly.
+
+=== Never Wait for Another Connection
+
+A callback must not wait blocking for another connection (e.g. `QueueSend` on a partner
+connection whose worker waits for this one → deadlock). For pairs that forward data in both
+directions (proxy), create the second connection with `NetComConnection.NewPartner, pProtocol`
+(called with the lock held, e.g. in `OnAccepted`): both then share one CritSect, and the lock
+owner is destroyed only after its partner.
+
+=== Register Safety in Callbacks
+
+Protocol methods MUST preserve all callee-saved registers they modify via `uses`:
+
+[source,asm]
+----
+; CORRECT: xsi preserved by 'uses xsi'
+Method MyProtocol.OnConnected, uses xbx xsi, pConnection:...
+  SetObject xsi
+  ...
+MethodEnd
+----
+
+This matters especially for TLS: `IsDataComplete?`, `ProcessData`, `OnHandshakeComplete`,
+`OnHandshakeFailed` and `OnError` are called from inside the TLS receive path, which relies on
+`xbx`, `xsi` and `xdi` keeping their values.
+
+== TLS Configuration
+
+=== Using TLS_Connection_Config
+
+[source,asm]
+----
+; In Protocol.Init — create shared config:
+New TLS_Connection_Config
+.if xax != NULL
+  mov [xsi].pTLSConfig, xax
+  OCall xax::TLS_Connection_Config.Init, xsi
+
+  ; Client settings
+  OCall [xsi].pTLSConfig::TLS_Connection_Config.SetTargetName, $OfsCStr("server.example.com")
+  OCall [xsi].pTLSConfig::TLS_Connection_Config.SetAllowedProtocols, \
+        SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_3_CLIENT
+  OCall [xsi].pTLSConfig::TLS_Connection_Config.SetVerifyServerName, TRUE
+
+  ; Server settings (instead of client settings above)
+  ; OCall [xsi].pTLSConfig::TLS_Connection_Config.SetServerCertProvider, \
+  ;       offset $ObjTmpl(MyServerCertProvider)
+  ; OCall [xsi].pTLSConfig::TLS_Connection_Config.SetAllowedProtocols, \
+  ;       SP_PROT_TLS1_2_SERVER or SP_PROT_TLS1_3_SERVER
+  ; OCall [xsi].pTLSConfig::TLS_Connection_Config.SetMutualAuth, TRUE   ; request client cert
+.endif
+----
+
+=== Certificate Validation
+
+Validation is *fail closed*: the session only becomes usable if the peer certificate was
+validated successfully.
+
+* *Client:* the server certificate is always validated. SChannel itself does not validate
+  anything (`ISC_REQ_MANUAL_CRED_VALIDATION`). With `SetVerifyServerName, TRUE` (default) a
+  target name is mandatory and must match the certificate (CN/SAN; an IP address target needs
+  an IP entry in the SAN).
+* *Server:* a client certificate is only requested and validated with `SetMutualAuth, TRUE`
+  (`TLS_CertValidator.ValidateClientEx`, client authentication EKU). SChannel does not map
+  client certificates to Windows accounts (`SCH_CRED_NO_SYSTEM_MAPPER`).
+* *Validator:* `TLS_SChannelContext.Init` installs `TLS_DefaultCertValidator` (chain,
+  trust, validity, EKU, host name; no revocation check). `SetCertValidator, pMyValidator`
+  replaces it. `SetCertValidator, NULL` (or not calling it) keeps the context's default -
+  it does *not* disable validation. A context without any validator rejects every peer.
+
+IMPORTANT: With the default validator, mutual authentication accepts *every* client
+certificate that chains to a trusted root and has the client authentication EKU. Which clients
+are admitted (issuers, single certificates, permissions) is decided by an own validator.
+
+=== Own Validator
+
+`TLS_CertValidator` is the extension point for own validation rules (strategy pattern).
+After the handshake, before the session becomes usable, `ValidatePeer` calls one of the Ex
+methods. Their base implementations forward to the short methods:
+
+[cols="2,3,3",options="header"]
+|===
+| Method | Called for | Base implementation
+| `ValidateEx, pCert, pszServerName, pTLSContext, pConnection`
+| Client: server certificate. `pszServerName` is the target name (ANSI) or NULL without a
+  name check.
+| `Validate, pCert, pszServerName`
+| `ValidateClientEx, pCert, pTLSContext, pConnection`
+| Server with mutual authentication: client certificate.
+| `ValidateClient, pCert` (default: `Validate, pCert, NULL`)
+|===
+
+A validator overrides either the short methods (certificate only) or the Ex methods
+(certificate, TLS context and connection). To keep the default checks, derive from
+`TLS_DefaultCertValidator` and call them with `ACall` first:
+
+[source,asm]
+----
+Object MyClientValidator,, TLS_DefaultCertValidator
+  RedefineMethod  ValidateClientEx, POINTER, POINTER, POINTER
+ObjectEnd
+
+Method MyClientValidator.ValidateClientEx, uses xsi, pCertContext:POINTER, \
+                                         pTLSContext:POINTER, pConnection:POINTER
+  SetObject xsi
+  ACall xsi.ValidateClientEx, pCertContext, pTLSContext, pConnection  ;Chain, validity, EKU
+  .if eax == S_OK
+    ; Own rules: issuer, thumbprint, [pConnection].RemoteAddr ...
+    ; Reject: mov eax, E_ACCESSDENIED (or another HRESULT)
+    ; Store the identity for the protocol in [pConnection].pData
+  .endif
+MethodEnd
+
+; Application: create an instance, Init, set it in the config
+OCall pTLSConfig::TLS_Connection_Config.SetCertValidator, pMyValidator
+----
+
+Rules:
+
+* Only `S_OK` admits the peer. Any other value rejects it: the handshake ends with
+  `TLS_CERTIFICATE_INVALID`, the value is stored in `dLastError` and arrives as `dError` in
+  `OnHandshakeFailed`. The validator does *not* call `Disconnect`, the context does.
+* The `CERT_CONTEXT` is only valid during the call. Keep it with
+  `CertDuplicateCertificateContext`.
+* The call runs on a worker thread inside the connection's critical section. A validator in a
+  shared config is called by several worker threads at the same time: keep its own data
+  immutable or protect it.
+* Neither the context nor the config owns the validator. It must outlive all connections that
+  use it.
+* Per-connection results (e.g. the client identity) belong into the protocol data
+  `[pConnection].pData`; the protocol can read them from `OnHandshakeComplete` on.
+* Never call an Ex method from `Validate` / `ValidateClient` (endless recursion through the
+  base implementation).
+* TLS 1.2: when the server validator rejects, the server's Finished has already been sent. The
+  client sees a completed handshake and then the close.
+
+A complete example is `TestClientValidator` in the TLS Test server
+(`Projects/X/NetCom/TLS Test/TLS Test Server/NetComTLSServer_Protocol.inc`): default checks,
+SHA-1 thumbprint against the INI setting `ClientThumbprint`, thumbprint in the protocol data.
+
+=== Server Certificate Provider
+
+Servers MUST provide a `TLS_ServerCertProvider` that returns a certificate with
+a private key. The provider receives the SNI hostname from the client's ClientHello:
+
+[source,asm]
+----
+Object MyServerCertProv,, TLS_ServerCertProvider
+  RedefineMethod  GetServerCert, POINTER, DWORD   ; pSNIHostname, dSNILen
+ObjectEnd
+
+Method MyServerCertProv.GetServerCert, uses xbx xsi, pSNIHostname:POINTER, dSNILen:DWORD
+  local hStore:HANDLE
+  SetObject xsi
+  ; pSNIHostname: ANSI, NOT null-terminated, length = dSNILen
+  ; dSNILen == 0: No SNI (client used IP address) → use default cert
+  ; dSNILen > 0: Select certificate based on hostname
+
+  ; Open read-only: without CERT_STORE_READONLY_FLAG the open fails for accounts without
+  ; write access (e.g. a service reading LocalMachine\MY)
+  invoke CertOpenStore, CERT_STORE_PROV_SYSTEM, 0, 0, \
+                        CERT_SYSTEM_STORE_CURRENT_USER or CERT_STORE_READONLY_FLAG \
+                        or CERT_STORE_OPEN_EXISTING_FLAG, $OfsCStr("MY")
+  .if xax == NULL
+    xor eax, eax
+    ExitMethod
+  .endif
+  mov hStore, xax
+  invoke CertFindCertificateInStore, hStore, \
+         X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, \
+         0, CERT_FIND_SUBJECT_STR, $OfsCStr("My Server Certificate"), NULL
+  mov xbx, xax
+  invoke CertCloseStore, hStore, 0
+  mov xax, xbx
+MethodEnd
+----
+
+NOTE: IP addresses do not produce SNI (RFC 6066). Only DNS hostnames trigger
+the SNI extension in the ClientHello.
+
+NOTE: The returned certificate must have an accessible private key (this sample does not
+check it; `FindCert` of the built-in providers does). The caller releases the context with
+`CertFreeCertificateContext`; SChannel keeps its own reference.
+
+TIP: Instead of a custom provider you can use the built-in `TLS_DefaultServerCertProvider`
+(LocalMachine store) or `TLS_DefaultClientCertProvider` (CurrentUser store). Both derive from
+the shared `TLS_CertProvider` base class, which provides `SetSearchCriteria`, `SetStoreName`
+and the store lookup (`FindCert`) plus the store scope (`SetStoreScope`, default CurrentUser;
+`TLS_DefaultServerCertProvider` overrides it to LocalMachine). Custom providers deriving from
+`TLS_ServerCertProvider` / `TLS_ClientCertProvider` inherit the same helpers and may call
+`ACall xsi.FindCert` instead of opening the store manually. Load order:
+`MakeObjects TLS_CertProvider` must come before the concrete providers.
+
+== Connection Teardown
+
+=== Client-side Disconnect
+
+[source,asm]
+----
+OCall Engine::NetComEngine.ConnectionsDisconnect   ; Sends TLS close_notify + TCP FIN
+invoke Sleep, 500                                  ; Wait for close_notify exchange
+OCall Engine::NetComEngine.ConnectionsDestroy      ; Mark for destruction
+OCall Engine::NetComEngine.ConnectionsClose        ; Close sockets
+----
+
+`NetComEngine.Done` runs exactly this sequence itself (after closing the listeners). The
+`Connections...` methods do not block on busy connections; they retry them in further passes.
+
+=== Server-side Disconnect (single connection)
+
+[source,asm]
+----
+OCall pConnection::NetComConnection.Disconnect, SD_BOTH   ; TLS: close_notify, then FIN
+OCall pConnection::NetComConnection.QueueDestroy          ; Destroy when all IO is done
+----
+
+`Close` closes the socket immediately and sends no TLS close_notify; use it only for an
+abortive termination (`Close, TRUE` = RST) or after the close_notify exchange. A TLS
+connection whose peer never answers the close_notify is closed by the `NetComSupervisor`
+after `dTLSShutdownTimeout` - TLS applications should therefore always run the engine with
+a supervisor.
+
+== Required Libraries
+
+[source,asm]
+----
+% includelib &LibPath&Windows\Ws2_32.lib       ; WinSock 2
+% includelib &LibPath&Windows\Secur32.lib      ; SSPI/SChannel TLS
+% includelib &LibPath&Windows\Crypt32.lib      ; Certificate APIs
+% includelib &LibPath&Windows\schannel.lib     ; SslGetServerIdentity (server SNI)
+% includelib &LibPath&Windows\ncrypt.lib       ; NCryptFreeObject (cert providers, CNG keys)
+----
+
+== Prohibitions and Common Mistakes
+
+[cols="1,2"]
+|===
+| Prohibition | Reason
+
+| UI calls in protocol callbacks
+| Callbacks come from the worker thread. Use `PostMessage`.
+
+| `New TLS_SChannelContext` without `Init`
+| No default validator -> every handshake ends with `TLS_CERTIFICATE_INVALID`.
+
+| Destroying the shared `TLS_Connection_Config` early
+| The TLS context still references cipher suites, validator and providers.
+
+| Expecting data to leave in `OnConnected` with TLS
+| It is held back until the handshake has completed (`OnHandshakeComplete`).
+
+| `SetObject` without `uses` clause
+| Destroys callee-saved registers → crash.
+
+| Blocking calls in callbacks
+| Blocks the worker thread for ALL connections.
+
+| Call `closesocket` directly
+| Always use `Close`. Direct closesocket bypasses flag logic.
+
+| Call `shutdown` directly
+| Always use `Disconnect`. Direct shutdown bypasses TLS close_notify.
+
+| Use `RcvIOJobChain` with TLS
+| TLS connections use `PlaintextChain` for decrypted data.
+
+| `Allocate` returns 0 although the TLS context is missing
+| The connection would run in plaintext. Return an error code (fail closed).
+
+| Use a stored connection pointer directly in an application thread
+| The connection may have been destroyed and reused. Keep pointer + ID, use
+  `AcquireConnection` / `ReleaseConnection`.
+
+| Wait for another connection in a callback
+| Deadlock between two workers. Create pairs with `NewPartner`.
+
+| Large messages with the default receive limit
+| Abort with `NCCN_RCV_LIMIT_EXCEEDED` above 1 MB of unconsumed data. Adjust `dMaxRcvBuffered`.
+|===
+
+== Differences Between TLS and Non-TLS
+
+[cols="2,3,3"]
+|===
+| Aspect | Without TLS | With TLS
+
+| Data transmitted from
+| `OnConnected`
+| `OnHandshakeComplete` (earlier `QueueSend` data is held back)
+
+| Additional callbacks
+| None
+| `OnHandshakeComplete`, `OnHandshakeFailed`, `OnConfigureTLS`
+
+| Protocol.Allocate
+| Optional: allocate pData
+| MUST create TLS_SChannelContext, call its `Init` and set pTLSContext
+
+| Data chain for ProcessData
+| `RcvIOJobChain`
+| `PlaintextChain`
+
+| QueueSend behavior
+| Data goes directly to socket
+| Data is automatically encrypted (transparent)
+
+| Disconnect behavior
+| TCP FIN immediately
+| TLS close_notify → wait for the peer (its data is still delivered until then) → then TCP FIN
+
+| Timeout on disconnect
+| Not relevant
+| `dTLSShutdownTimeout` (default 5s, `NetComSupervisor`) — then abortive close
+
+| Peer closes without signing off
+| `OnDisconnected` with 0
+| `OnDisconnected` with `TLS_TRUNCATED` (FIN without close_notify)
+
+| Recommended IOJob buffer size
+| MSS (1460), 16 KB for streaming
+| 16 KB + 1 KB
+|===
+
+== Related Documentation
+
+* `Help/NetCom/EN/NetCom-Architecture.adoc` — IOCP engine internals, flow diagrams, flags,
+  lifecycle, locking rules
+* `Help/NetCom/EN/TLS-Architecture.adoc` — TLS layer details, chains, shutdown, SNI
+* `Help/NetCom/EN/TLS-Schema.adoc` — Developer schema (events, configuration, threading)
+* `Help/NetCom/DE/` — German version of all documents

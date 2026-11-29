@@ -1,0 +1,856 @@
+= NetCom TLS Architecture – Chain-basiertes Receive
+:author: ObjAsm
+:revdate: 2026-11-29
+
+== Überblick
+
+Die TLS-Integration in NetCom verwendet ein Chain-basiertes Receive-Design, das die bestehende
+IOCP-Architektur respektiert und die korrekte Datenreihenfolge garantiert, auch wenn
+IOCP-Completions von mehreren Worker-Threads in beliebiger Reihenfolge geliefert werden.
+
+Pro Connection läuft immer nur ein Thread durch den TLS-Code: Der Worker-Thread betritt die
+Connection-CritSect vor jeder Completion, es ist immer nur ein WSARecv ausstehend (der nächste
+wird innerhalb der CritSect gepostet), und die Einstiegspunkte aus Anwendungs-Threads
+(`QueueSend`, `Disconnect`) betreten dieselbe (rekursive) CritSect (`pCritSect`). Ein
+Anwendungs-Thread darf eine Connection nur zwischen `NetComEngine.AcquireConnection` und
+`ReleaseConnection` verwenden (siehe `NetCom-Architecture.adoc`, „Sperren und Threads“).
+
+== IOJob-Chains
+
+Die `NetComConnection` verwendet zwei separate IOJob-Chains:
+
+[cols="1,2,2"]
+|===
+| Chain | Inhalt | Verwendet von
+
+| `RcvIOJobChain`
+| Rohe Ciphertext-IOJobs (WSARecv)
+| Drain-Loop in `OnReceivedTLS`
+
+| `PlaintextChain`
+| Entschlüsselte Plaintext-IOJobs
+| Protocol (`IsDataComplete?`, `ProcessData`)
+|===
+
+Bei Non-TLS-Connections wird nur `RcvIOJobChain` verwendet (unverändert gegenüber dem Originaldesign).
+
+== Datenpfad (TLS Empfang)
+
+----
+WSARecv → IOJob (IOF_JOB_COMPLETED) → RcvIOJobChain
+    → QueueReceive (nächster WSARecv wird VOR der TLS-Verarbeitung gepostet; unkritisch,
+      weil der Drain-Loop nur completed IOJobs nimmt)
+    → (Drain-Loop: Chain von vorne, nur completed IOJobs)
+Reassembly-Buffer (TLS_Context.pReassemblyBuffer)
+    → (Decrypt: in-place, SSPI DecryptMessage)
+pPlaintext (zeigt IN den Reassembly-Buffer)
+    → (DeliverPlaintext: MemClone in frische IOJobs)
+PlaintextChain → Protocol.IsDataComplete? / ProcessData
+    → CheckRcvLimit (RcvIOJobChain + PlaintextChain gegen dMaxRcvBuffered)
+----
+
+== Datenpfad (TLS Senden)
+
+----
+QueueSend (betritt CritSect)
+  ├─ TLS_STATE_DATA:            FlushPendingTLS (zuerst ältere Daten), dann QueueSendTLS
+  │                               → Fragmentierung auf dMaxMessageSize (cbMaximumMessage)
+  │                               → TLS_Context.Encrypt (Header | Daten | Trailer im
+  │                                 pEncryptBuffer) → IOJobs → WSASend
+  ├─ TLS_STATE_NONE/HANDSHAKE:  Kopie in die PendingSendChain (nichts wird gesendet)
+  └─ TLS_STATE_SHUTDOWN/ERROR:  nichts senden, Rückgabe 0
+
+Handshake abgeschlossen (auch nach Renegotiation) → FlushPendingTLS
+  → PendingSendChain verschlüsselt in Reihenfolge senden
+
+SSPI-Tokens (Handshake, Alerts, close_notify) → TLS_SChannelContext.SendToken
+  → NetComConnection.QueueSendRaw (unverschlüsselt, bereits von SChannel geschützt)
+----
+
+Applikationsdaten werden damit nie im Klartext gesendet. Der `pEncryptBuffer` wird pro
+`Encrypt` wiederverwendet; die Ausgabe muss vor dem nächsten Aufruf kopiert sein.
+
+`QueueSendRaw` hält die CritSect über alle Teilstücke und sendet nichts mehr nach `Close`
+(`NCC_CLOSED`). `NCC_SND_PAUSED` prüft nur `QueueSend` für Anwendungsdaten; SSPI-Tokens
+(Handshake, close_notify) werden nie wegen einer Sendepause verworfen. Die Sende-Backpressure (`NCC_SND_QUEUE_HIGH`,
+`OnSendQueueLow`) gilt für TLS-Connections genauso, siehe `NetCom-Architecture.adoc`.
+
+== Buffer-Übersicht
+
+[cols="1,2,2,1"]
+|===
+| Schritt | Buffer | Eigentümer | Größe
+
+| WSARecv
+| IOJob.WSABuf.buf
+| IOJobPool
+| `dBufferSize` (`NetComEngine.Init`); empfohlen 16 KB + 1 KB
+
+| Drain → Decrypt
+| TLS_Context.pReassemblyBuffer
+| TLS_Context
+| 18437 B (`TLS_MAX_RECORD_SIZE`) / ggf. größer nach StreamSizes
+
+| Plaintext-Übergabe
+| Neuer IOJob.WSABuf.buf
+| IOJobPool
+| `dBufferSize`
+|===
+
+Mit 16 KB + 1 KB (`TT_IOJOB_BUFFER_SIZE` im TLS Test) passt ein vollständiger TLS-Record inkl.
+Header und Trailer in einen IOJob; `QueueSendTLS` sendet dann einen IOJob pro Record. Gemessen
+sank die CPU-Zeit des TLS-Test-Servers für den 15-MB-Echo-Test von 2,6 s auf 1,8 s.
+
+== Design-Regeln
+
+=== 1. Reihenfolge-Garantie
+
+Der Drain-Loop iteriert die `RcvIOJobChain` von *vorne* und stoppt beim ersten
+nicht-completed IOJob. Die Chain-Reihenfolge (Anhänge-Reihenfolge in `DoRcvIOJob`)
+entspricht der TCP-Byte-Sequenz.
+
+=== 2. IOF_JOB_COMPLETED
+
+Wird in `NetComEngine` (IOCP Worker-Thread) gesetzt *bevor* `OnReceived` aufgerufen wird.
+Nur IOJobs mit diesem Flag werden im Drain-Loop verarbeitet.
+
+=== 3. Reassembly-Buffer
+
+Liegt als `DefineVariable` in `TLS_Context` (Basisklasse):
+
+* `pReassemblyBuffer` → Heap-allozierter Buffer
+* `dReassemblyCapacity` → Allozierte Größe
+* `dReassemblyUsed` → Aktuell verwendete Bytes
+
+Allokation:
+
+* In `StartClientHandshake` / `StartServerHandshake`: `TLS_MAX_RECORD_SIZE` = 18437 Byte
+  (5 Header + 16384 Fragment + 2048 Expansion, RFC 5246) – fasst genau einen vollständigen Record
+* In `AllocateBuffers` (nach Handshake): ggf. vergrößert auf
+  cbHeader + cbMaximumMessage + cbTrailer; der Inhalt bleibt dabei erhalten
+
+=== 4. Deferred EXTRA Shift
+
+`Decrypt` verschiebt EXTRA-Daten *nicht* sofort im Reassembly-Buffer.
+Stattdessen wird `pDeferredExtra` gesetzt. Der Aufrufer (`OnReceivedTLS`) lässt
+erst `DeliverPlaintext` den Plaintext in frische IOJobs kopieren, *dann* führt er den
+MemShift aus (auch wenn der Record keinen Plaintext enthielt).
+Verhindert Überschreiben des Plaintexts (der ebenfalls im Reassembly-Buffer liegt).
+
+=== 5. Decrypt kopiert nicht
+
+`Decrypt` arbeitet direkt auf dem Reassembly-Buffer. Die Daten wurden bereits vom
+Drain-Loop dorthin kopiert. Kein internes Kopieren mehr in `Decrypt`.
+
+=== 6. Reassembly-Buffer als Konsolidierungsschicht
+
+Der Reassembly-Buffer hat einen wichtigen Nebeneffekt: Er verhindert IOJob-Akkumulation.
+
+Bei *Plain-Connections* (ohne TLS) bleibt jeder empfangene IOJob in der RcvIOJobChain,
+bis `IsDataComplete?` eine vollständige Nachricht erkennt. Bei schnellem Senden
+akkumulieren IOJobs linear — jedes TCP-Segment erzeugt einen IOJob der wartet.
+
+Bei *TLS-Connections* werden die IOJob-Daten sofort in den Reassembly-Buffer kopiert
+und der IOJob wird umgehend an den Pool zurückgegeben. Der Buffer konsolidiert alle
+Fragmente intern. Dadurch befinden sich im Normalfall maximal 1–2 IOJobs gleichzeitig
+in der RcvIOJobChain — unabhängig von der Sendefrequenz des Peers.
+
+Diese Eigenschaft macht die Ciphertext-Seite immun gegen das IOJob-Akkumulationsproblem.
+Der Klartext sammelt sich dagegen in der `PlaintextChain`, solange `IsDataComplete?` keine
+vollständige Nachricht findet; das begrenzt `NetComProtocol.dMaxRcvBuffered` (Default 1 MB,
+`OnError(NCCN_RCV_LIMIT_EXCEEDED)` + abortiver Abbau).
+
+=== 7. Protocol-Kompatibilität
+
+`IsDataComplete?` und `ProcessData` bekommen IOJobs aus der `PlaintextChain`.
+TLS-fähige Protocol-Klassen müssen beim Iterieren prüfen:
+
+[source,asm]
+----
+mov xdx, pConnection
+.if [xdx].$Obj(NetComConnection).pTLSContext != NULL
+  lea xcx, [xdx].$Obj(NetComConnection).PlaintextChain
+.else
+  lea xcx, [xdx].$Obj(NetComConnection).RcvIOJobChain
+.endif
+----
+
+== Lebenszyklus PlaintextChain
+
+[cols="1,3"]
+|===
+| Phase | Aktion
+
+| Init
+| `SDLL_Init` in `NetComConnection.Init`
+
+| Füllung
+| `DeliverPlaintext` (aus `OnReceivedTLS`) holt frische IOJobs aus dem Pool, kopiert
+  Plaintext hinein und ruft `IsDataComplete?` / `ProcessData` auf
+
+| Konsumierung
+| `ProcessData`-Rückgabewert → verbrauchte IOJobs aus Chain entfernen + Pool zurückgeben
+
+| Cleanup
+| `FreeRessources` gibt alle verbliebenen IOJobs an den Pool zurück
+|===
+
+== Handshake-Pfad
+
+Im Handshake-State (`TLS_STATE_HANDSHAKE`) werden die Daten aus der `RcvIOJobChain`
+in den Reassembly-Buffer kopiert und direkt an `ProcessHandshakeData` übergeben.
+Es gibt keine PlaintextChain-Interaktion während des Handshakes.
+
+`ProcessHandshakeData` arbeitet direkt mit `pData`/`dDataSize` (die auf den
+Reassembly-Buffer zeigen). EXTRA-Daten nach ISC/ASC-Aufrufen werden über
+`KeepExtra` per `MemShift` an den Buffer-Anfang verschoben, `dReassemblyUsed` wird
+entsprechend auf die EXTRA-Größe gesetzt (oder 0 wenn alles verbraucht). Bei ISC/ASC ist
+`pvBuffer` des EXTRA-Buffers nicht gesetzt; die Position ergibt sich aus dem Ende der Eingabe.
+`KeepExtra` läuft *vor* `AllocateBuffers`, weil dieses den Buffer neu allozieren kann.
+
+`OnReceivedTLS` ruft `ProcessHandshakeData` so lange auf, wie Daten verbraucht werden. Wird der
+Zustand DATA, folgen `FlushPendingTLS` und sofort die Entschlüsselung von Daten, die nach der
+letzten Handshake-Nachricht im Buffer lagen.
+
+=== Handshake-Abschluss und Zertifikatsprüfung
+
+Bei `SEC_E_OK` von ISC/ASC (`@@HandshakeComplete`):
+
+1. `ValidatePeer` prüft das Peer-Zertifikat (fail closed, siehe „Zertifikatsprüfung“)
+2. `QueryContextAttributesA(SECPKG_ATTR_STREAM_SIZES)` → `StreamSizes`
+3. `AllocateBuffers`, `dMaxMessageSize` = cbMaximumMessage
+4. Zustand `TLS_STATE_DATA`
+5. `OnHandshakeComplete` – nur beim ersten Handshake (`bHandshakeDone`)
+
+Jeder Fehler führt zu `TLS_STATE_ERROR`, `OnHandshakeFailed(dLastError)`, `OnError` und
+`Disconnect(SD_BOTH)`. Die ursprüngliche Ursache (SECURITY_STATUS, Zertifikats-HRESULT oder
+`TLS_xxx`-Code) steht in `dLastError`.
+
+Weitere Abbruchpfade des Handshakes:
+
+[cols="2,3"]
+|===
+| Situation | Ablauf
+
+| Handshake lässt sich nicht starten (`StartClientHandshake` in `OnConnected`,
+  `StartServerHandshake` in `Admit`)
+| `OnHandshakeFailed` + `OnError` mit demselben `TLS_xxx`-Code, `QueueDestroy` + `Close(TRUE)`.
+  Kein Rückfall auf Klartext.
+
+| Handshake nach `dHandshakeTimeout` (15 s ab `StartTime`) nicht fertig
+| Supervisor: `OnHandshakeFailed` + `OnError(TLS_HANDSHAKE_TIMEOUT)`, abortiver Abbau.
+  Fängt auch Peers ab, die Handshake-Bytes nur tröpfchenweise senden.
+
+| Peer schließt (FIN) während des ersten Handshakes
+| `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)`, `OnDisconnected` mit `TLS_TRUNCATED`,
+  `QueueDestroy` + `Close`
+|===
+
+`Protocol.Allocate` muss scheitern, wenn der TLS-Context nicht angelegt werden kann (fail
+closed): Dann legt `NetComConnection.Init` keinen Socket an. Gibt `Allocate` trotzdem 0 zurück,
+liefe die Connection ohne `pTLSContext` im Klartext.
+
+Fordert ein Server ein Client-Zertifikat an (`SEC_I_INCOMPLETE_CREDENTIALS`), holt der Client
+es einmalig vom `TLS_ClientCertProvider`, erzeugt die Credentials neu und wiederholt
+`InitializeSecurityContext` mit denselben Eingabedaten.
+
+=== Renegotiation (TLS 1.2) und Post-Handshake-Nachrichten (TLS 1.3)
+
+`DecryptMessage` kann während einer aktiven DATA-Session `SEC_I_RENEGOTIATE`
+zurückgeben: bei TLS 1.2 nach einem HelloRequest oder neuen ClientHello, bei TLS 1.3 nach
+Post-Handshake-Nachrichten wie NewSessionTicket oder KeyUpdate. Ablauf:
+
+----
+Decrypt: SEC_I_RENEGOTIATE
+  → State = TLS_STATE_HANDSHAKE
+  → pPlaintext = NULL, dPlaintextSize = 0
+  → EXTRA-Daten (falls vorhanden) an den Buffer-Anfang verschoben
+
+OnReceivedTLS (Decrypt-Loop): GetState == TLS_STATE_HANDSHAKE
+  → ProcessHandshakeData sofort aufrufen (auch mit 0 Bytes!)
+  → ISC/ASC generiert ggf. Antwort-Token → SendToken → QueueSendRaw
+  → Normale Handshake-Continuation über weitere WSARecv-Completions
+  → SEC_E_OK → Zertifikat erneut prüfen → State zurück auf TLS_STATE_DATA
+  → FlushPendingTLS (zwischenzeitlich per QueueSend übergebene Daten)
+  → OnHandshakeComplete wird NICHT erneut aufgerufen
+----
+
+IMPORTANT: `ProcessHandshakeData` muss auch mit `dReassemblyUsed = 0` aufgerufen werden.
+Der HelloRequest des Peers wird vollständig von `DecryptMessage` konsumiert und hinterlässt
+keine EXTRA-Daten. ISC benötigt trotzdem einen Aufruf (mit leerem Input) um den
+ClientHello zu generieren.
+
+NOTE: TLS 1.3 kennt keine Renegotiation, SChannel meldet Post-Handshake-Nachrichten aber über
+denselben Status. Der Pfad ist daher für TLS 1.2 und 1.3 relevant.
+
+== Shutdown-Pfad
+
+Der TLS-Shutdown (`close_notify`) wird getrennt vom Handshake behandelt.
+`ProcessHandshakeData` darf im Shutdown-State **nicht** aufgerufen werden, da
+`InitializeSecurityContext`/`AcceptSecurityContext` mit Shutdown-Records nichts
+anfangen können und einen Fehler zurückgeben.
+
+=== Initiator-Pfad (wir senden close_notify)
+
+----
+Disconnect(SD_SEND oder SD_BOTH), nur im Zustand TLS_STATE_DATA
+  → TLS_Context.Shutdown  (ApplyControlToken(SCHANNEL_SHUTDOWN) + ISC/ASC,
+                           close_notify-Token via SendToken → QueueSendRaw)
+  → State = TLS_STATE_SHUTDOWN
+  → Erfolg: NCC_TLS_SHUTDOWN_PENDING gesetzt, ExitMethod (kein TCP-shutdown noch)
+  → Fehler (TLS_SHUTDOWN_FAILED, State = ERROR): sofort shutdown(hSocket, direction),
+    DISCONNECTED mit dDisconnectError = TLS_SHUTDOWN_FAILED
+      ... Peer sendet evtl. noch Daten, dann sein close_notify ...
+  → WSARecv Completion → OnReceived → OnReceivedTLS
+  → Drain-Loop: Peer-Daten in Reassembly-Buffer
+  → GetState == TLS_STATE_SHUTDOWN und NCC_TLS_SHUTDOWN_PENDING → Decrypt-Loop
+      → Application Data: DeliverPlaintext wie im DATA-Zustand (Half-Close)
+      → SEC_I_CONTEXT_EXPIRED (close_notify des Peers): bCloseNotifyReceived = TRUE
+          → NCC_TLS_SHUTDOWN_PENDING löschen, Rest des Buffers verwerfen
+          → shutdown(hSocket, SD_SEND) – TCP FIN senden
+          → NCC_SHUTDOWN_SND_LOCAL setzen
+          → COMPLETION_KEY_DISCONNECTED posten (SD_SEND, NO_ERROR)
+----
+
+=== Responder-Pfad (Peer sendet close_notify an uns)
+
+----
+WSARecv Completion → OnReceived → OnReceivedTLS
+  → State == TLS_STATE_DATA → Decrypt aufrufen
+  → DecryptMessage gibt SEC_I_CONTEXT_EXPIRED zurück
+  → State = TLS_STATE_SHUTDOWN (in Decrypt)
+  → pPlaintext = NULL (kein Applikations-Klartext)
+  → Decrypt-Loop: GetState == TLS_STATE_SHUTDOWN:
+      → TLS_Context.Shutdown (eigene close_notify als Antwort senden)
+      → shutdown(hSocket, SD_SEND)
+      → NCC_SHUTDOWN_SND_LOCAL setzen
+      → COMPLETION_KEY_DISCONNECTED posten (Richtung SD_RECEIVE)
+----
+
+=== Wichtig
+
+* Half-Close (seit 2026-11-29): RFC 8446 §6.1 verbietet nur dem *Absender* eines close_notify,
+  danach weitere Daten zu senden. Nach *unserem* close_notify wird deshalb weiter entschlüsselt,
+  und die Daten des Peers (z.B. die Antwort nach `Disconnect(SD_SEND)`) werden zugestellt, bis
+  sein close_notify eintrifft (`TLS_Context.bCloseNotifyReceived`). Nach dem close_notify des
+  Peers werden alle weiteren Daten verworfen. `QueueSend` liefert nach unserem close_notify 0.
+  Gemessen (Windows 10, TLS 1.2): SChannel entschlüsselt nach
+  `ApplyControlToken(SCHANNEL_SHUTDOWN)` weiter.
+* Ein `SEC_I_RENEGOTIATE` nach unserem close_notify (TLS 1.3 Post-Handshake-Nachricht) startet
+  keinen Handshake mehr; der Zustand bleibt SHUTDOWN (unter Windows 10 nicht testbar).
+* Antwortet der Peer gar nicht, schließt der `NetComSupervisor` die Verbindung nach
+  `dTLSShutdownTimeout` (5 s ohne Aktivität) abortiv. Ohne Supervisor gibt es diesen Timeout
+  nicht.
+* Nie `Close(TRUE)` direkt nach `Disconnect` aufrufen: Der RST verwirft das gerade gequeuete
+  close_notify. Der Inaktivitäts-Timeout des Supervisors markiert eine solche Verbindung nur mit
+  `QueueDestroy`; sie wird nach der Antwort des Peers oder nach dem TLS-Shutdown-Timeout
+  abgebaut.
+* Der Shutdown-State wird in `OnReceivedTLS` **vor** dem Handshake-State geprüft,
+  damit keine versehentliche Weiterleitung an `ProcessHandshakeData` stattfindet
+* `NCC_TLS_SHUTDOWN_PENDING` unterscheidet den Initiator-Pfad vom Responder-Pfad
+* Im Responder-Pfad wird die close_notify-Antwort **unterdrückt** wenn `NCC_SHUTDOWN_SND_REMOTE`
+  gesetzt ist (Peer hat FIN gleichzeitig mit close_notify gesendet – typisch für NGINX/Apache).
+  Das vermeidet RST-Pakete die durch Senden an einen bereits geschlossenen Peer-Socket entstehen.
+
+== Error-Suppression bei TLS Shutdown
+
+`NetComConnection.OnError` enthält einen Guard der IOCP-Errors nach einem TLS-Shutdown
+unterdrückt. Typisch: WSAESHUTDOWN (10058) oder WSAECONNRESET (10054) auf pending
+WSARecv-IOJobs nachdem `shutdown(SD_SEND)` aufgerufen wurde.
+
+Guard-Bedingung:
+* `NCC_SHUTDOWN_SND_LOCAL` gesetzt (= `shutdown(hSocket, SD_SEND)` wurde ausgeführt)
+* `pTLSContext != NULL` (nur TLS-Connections – Non-TLS behält das Originalverhalten)
+
+Verhalten:
+* IOJob wird aus der RcvIOJobChain entfernt (falls RECV) und an den Pool zurückgegeben
+* Error wird **nicht** an `NetComProtocol.OnError` propagiert
+* Der Shutdown kann nicht mehr abgeschlossen werden (kein Receive mehr ausstehend, die
+  Sendeseite ist gestört): `QueueDestroy` + `Close(TRUE)` statt auf einen Supervisor-Timeout
+  zu warten
+* Reihenfolge der Guards: `NCC_CLOSED` (erster Guard, wie bisher) → `NCC_SHUTDOWN_SND_LOCAL + TLS`
+
+== Fehler im Datenpfad
+
+[cols="2,3"]
+|===
+| Situation | Ablauf
+
+| `Decrypt` scheitert (beschädigter oder gefälschter Record)
+| `OnError(pConnection, NULL, TLS_DECRYPT_ERROR)`, `QueueDestroy` + `Close(TRUE)`. Der
+  TLS-Strom ist unbrauchbar; vorher blieb die Connection bis zum Inaktivitäts-Timeout offen.
+
+| `DeliverPlaintext` bekommt keinen IOJob (Speichermangel)
+| `NCCN_OUT_OF_MEMORY`, `QueueDestroy` + `Close(TRUE)`
+
+| Zu viele unkonsumierte Daten
+| `CheckRcvLimit`: `OnError(NCCN_RCV_LIMIT_EXCEEDED)`, abortiver Abbau
+|===
+
+Getestet: Ein Garbage-Record nach dem Handshake führt nach 0,02–0,04 s zum Reset.
+
+== FIN-Behandlung bei TLS-Connections
+
+Der FIN-Pfad in `OnReceived` (dBytesConsumed == 0) unterscheidet drei Fälle:
+
+[cols="1,3"]
+|===
+| Bedingung | Aktion
+
+| `NCC_TLS_SHUTDOWN_PENDING`
+| Initiator-Pfad: Wir haben close_notify gesendet, Peer antwortet mit FIN statt
+  close_notify. Eigenen FIN senden, DISCONNECTED (SD_SEND) mit `TLS_TRUNCATED`: Die Daten,
+  die der Peer nach unserem close_notify gesendet hat, können unvollständig sein.
+
+| `pTLSContext != NULL` (kein PENDING)
+| TLS Responder/Truncated-Close: Prüft ob `NCC_SHUTDOWN_SND_LOCAL` schon gesetzt ist
+  (= close_notify-Antwort wurde bereits gesendet → nichts tun). Falls nicht: Truncated
+  Close – Peer sendet FIN ohne close_notify → lokalen Shutdown + DISCONNECTED mit
+  `dDisconnectError = TLS_TRUNCATED` (nur wenn noch nichts gepostet war). Ein unvollständiger
+  Record im Reassembly-Buffer gehört dazu. Im ersten Handshake zusätzlich
+  `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)` und `QueueDestroy` + `Close`.
+
+| Weder TLS noch PENDING
+| Non-TLS-Pfad: `Disconnect(SD_RECEIVE)` wie bisher.
+|===
+
+== Session-Cache
+
+`dwSessionLifespan = 1` in `SCHANNEL_CRED` (Client-Modus) deaktiviert effektiv
+den Windows TLS-Session-Cache. Ohne dies kann SChannel Session-Resumption
+versuchen und verschlüsselte Daten senden die der frische Security-Context
+nicht entschlüsseln kann (`SEC_E_INVALID_TOKEN`).
+
+== SNI (Server Name Indication)
+
+Der Hostname wird über `TLS_Connection_Config.SetTargetName` gesetzt. Die Methode akzeptiert
+einen String im aktuellen `TARGET_STR_TYPE` (ANSI oder WIDE) und speichert ihn intern immer
+als ANSI (SChannel-Anforderung). Im WIDE-Build wird automatisch via `StrW2NewStrA` konvertiert.
+
+`ApplyTLSConfig` überträgt den Hostnamen per `TLS_Context.SetTargetName` auf den TLS_Context,
+der eine eigene Kopie anlegt (`StrNewA`). Der Hostname wird an `InitializeSecurityContext`
+als `pszTargetName` übergeben und bewirkt:
+
+* SChannel fügt die SNI-Extension im Client Hello ein
+* Server mit mehreren vhosts wählen das korrekte Zertifikat
+* Der Hostname wird für Zertifikatsvalidierung (CN/SAN-Match) verwendet wenn
+  `bVerifyServerName = TRUE`
+
+[cols="1,3"]
+|===
+| Seite | Verhalten
+
+| Client
+| SNI wird über `TLS_Connection_Config.SetTargetName` gesetzt und via `OnConfigureTLS`
+  an die Connection übergeben. Wird in beiden ISC-Aufrufen (first call + continuation) übergeben.
+
+| Server
+| SNI wird aus dem ClientHello extrahiert via `SslGetServerIdentity` und an
+  `GetServerCert(pSNI, dSNILen)` übergeben. Der Provider wählt das Zertifikat.
+  Siehe Abschnitt "Server-seitiges SNI".
+|===
+
+Anwendung im TLS Test Client:
+[source,asm]
+----
+; In Protocol.Init → shared Config erstellen:
+New TLS_Connection_Config
+OCall xax::TLS_Connection_Config.Init, xsi
+OCall xax::TLS_Connection_Config.SetTargetName, $OfsCStr("server.example.com")
+OCall xax::TLS_Connection_Config.SetVerifyServerName, TRUE
+
+; In Protocol.OnConfigureTLS → Config liefern:
+Method MyProtocol.OnConfigureTLS,, pConnection:$ObjPtr(NetComConnection)
+  SetObject xcx
+  mov xax, [xcx].pTLSConfig
+MethodEnd
+----
+
+== Zertifikatsprüfung (ValidatePeer) und Default-Validator
+
+=== Woher kommt der Validator?
+
+* `TLS_SChannelContext.Init` setzt `pCertValidator` auf `$ObjTmpl(TLS_DefaultCertValidator)`.
+  `New` allein (ohne `Init`) hinterlässt `pCertValidator = NULL`.
+* `TLS_Connection_Config.GetCertValidator` liefert den in der Config gesetzten Validator oder
+  NULL. Die Config referenziert den Default-Validator bewusst nicht, damit NetCom nicht von
+  `TLS_DefaultCertValidator` abhängt.
+* `ApplyTLSConfig` überträgt nur einen Validator `!= NULL`. `SetCertValidator, NULL` bedeutet
+  daher „Default des Context behalten“ – die Prüfung lässt sich damit *nicht* abschalten.
+
+=== ValidatePeer (fail closed)
+
+Wird nach jedem erfolgreichen Handshake aufgerufen (auch nach Renegotiation), *bevor* die
+Session nutzbar wird. Jeder Fehler führt zu `TLS_CERTIFICATE_INVALID`, der Grund steht in
+`dLastError`.
+
+[cols="1,3"]
+|===
+| Seite | Regel
+
+| Client
+| Ein Server-Zertifikat und ein Validator sind Pflicht (SChannel prüft wegen
+  `ISC_REQ_MANUAL_CRED_VALIDATION` selbst nichts). Mit `bVerifyServerName` ist ein Target-Name
+  Pflicht; geprüft wird mit `ValidateEx(pCert, pTargetName, pTLSContext, pConnection)`, sonst
+  `ValidateEx(pCert, NULL, pTLSContext, pConnection)`.
+
+| Server
+| Nur mit `bMutualAuth` (`SetMutualAuth, TRUE`): `ASC_REQ_MUTUAL_AUTH` (= 2) wird angefordert,
+  ein Client-Zertifikat und ein Validator sind Pflicht, geprüft wird mit
+  `ValidateClientEx(pCert, pTLSContext, pConnection)`. Ohne `bMutualAuth` findet keine Prüfung
+  statt. Die Server-Credentials setzen `SCH_CRED_NO_SYSTEM_MAPPER`: SChannel ordnet
+  Client-Zertifikate keinem Windows-Konto zu.
+|===
+
+Die Basisimplementierungen in `TLS_CertValidator` reichen weiter: `ValidateEx` an
+`Validate(pCert, pszServerName)`, `ValidateClientEx` an `ValidateClient(pCert)` und dieses an
+`Validate(pCert, NULL)`. Bestehende Validatoren funktionieren damit unverändert; ein eigener
+Validator überschreibt die Ex-Methoden, wenn er pro Verbindung entscheiden oder die Identität
+an das Protokoll geben will (`[pConnection].pData`). Regeln und Beispiel: API-Referenz,
+Abschnitt „Eigener Validator“.
+
+Der Aufruf läuft im Worker-Thread innerhalb der Critical Section der Verbindung. Ein Validator
+in einer gemeinsamen Config läuft daher für verschiedene Verbindungen gleichzeitig. Das
+`CERT_CONTEXT` gibt `ValidatePeer` direkt nach dem Aufruf frei.
+
+IMPORTANT: Der Default-Validator ist bewusst nur die Basisprüfung. Mit Mutual Auth nimmt er
+jedes vertrauenswürdige Client-Zertifikat mit EKU Client-Authentifizierung an. Aussteller oder
+einzelne Clients einschränken ist Aufgabe eines eigenen Validators (Beispiel:
+`TestClientValidator` im TLS Test Server).
+
+=== TLS_DefaultCertValidator
+
+Zustandslos; die Template-Instanz wird von allen Connections geteilt. Prüft:
+
+* Zertifikatskette (CertGetCertificateChain, mit dem Peer-Store als zusätzlichem Store für
+  mitgesendete Zwischenzertifikate)
+* Extended Key Usage: Server-Authentifizierung (`Validate`) bzw. Client-Authentifizierung
+  (`ValidateClient`)
+* SSL-Policy (CertVerifyCertificateChainPolicy mit CERT_CHAIN_POLICY_SSL,
+  `AUTHTYPE_SERVER` bzw. `AUTHTYPE_CLIENT`)
+* Ablaufdatum und Vertrauenswürdigkeit der Root-CA
+* **Hostname (CN/SAN-Match)** wenn `pszServerName != NULL` übergeben wird
+* *Keine* Sperrlistenprüfung (Revocation)
+
+Jeder Fehler – auch Speichermangel bei der Hostnamen-Konvertierung – gilt als Ablehnung.
+
+=== Hostname-Validierung
+
+Die `Validate`-Signatur: `Validate(pCertContext, pszServerName)`.
+
+* `pszServerName = ANSI-Hostname` → CN/SAN wird geprüft, bei Mismatch: `CERT_E_CN_NO_MATCH`
+* `pszServerName = NULL` → keine Hostname-Prüfung (nur Chain/Trust/Expiry)
+
+Der `TLS_SChannelContext` übergibt `pTargetName` an `ValidateEx` (und damit an `Validate`), wenn
+`bVerifyServerName = TRUE`, ansonsten NULL. Auf Server-Seite wird stattdessen
+`ValidateClientEx` / `ValidateClient` verwendet (ohne Hostnamen).
+
+NOTE: Ist das Ziel eine IP-Adresse (z.B. `127.0.0.1`), muss das Server-Zertifikat diese als
+IP-Eintrag im SAN enthalten, sonst schlägt die Hostnamen-Prüfung fehl.
+
+Intern konvertiert der Validator den ANSI-Hostnamen via `StrA2NewStrW` nach WIDE
+(erforderlich für `SSL_EXTRA_CERT_CHAIN_POLICY_PARA.pwszServerName`) und gibt den
+WIDE-String nach der Prüfung via `StrDispose` frei.
+
+== Framework-Abhängigkeiten (NetCom.inc includes)
+
+`NetCom.inc` inkludiert automatisch:
+
+* `TLS_Connection_Config.inc` → Immutable TLS-Konfigurationscontainer
+* `TLS_Context.inc` → Abstrakte TLS-Basisklasse
+* `TLS_CertValidator.inc` → Abstrakte Validator-Basisklasse
+
+Anwendungen die `MakeObjects NetCom` verwenden, bekommen diese automatisch.
+
+Folgende TLS-Objekte müssen **explizit** per `MakeObjects` geladen werden:
+
+* `TLS_DefaultCertValidator` → Default-Implementierung der Zertifikatsvalidierung
+* `TLS_CertProvider` → Gemeinsame Basisklasse der Cert-Provider (Suchkriterien + Store-Lookup)
+* `TLS_ClientCertProvider` → Client-Zertifikats-Provider Basisklasse (erbt von TLS_CertProvider)
+* `TLS_ServerCertProvider` → Server-Zertifikats-Provider Basisklasse (erbt von TLS_CertProvider)
+* `TLS_SChannelContext` → SChannel/SSPI-Implementierung
+
+IMPORTANT: `TLS_CertProvider` muss **vor** `TLS_ClientCertProvider` und `TLS_ServerCertProvider`
+geladen werden, da beide von ihm erben. Andernfalls: `Symbol not defined: TPL_OA_TLS_CertProvider`.
+
+Beispiel (Anwendung):
+[source,asm]
+----
+MakeObjects NetCom
+MakeObjects TLS_CertProvider
+MakeObjects TLS_ClientCertProvider, TLS_ServerCertProvider, TLS_DefaultCertValidator
+MakeObjects TLS_SChannelContext
+----
+
+NOTE: `TLS_SChannelContext.Init` verwendet das Template von `TLS_DefaultCertValidator`;
+dieser muss daher immer mitgeladen werden.
+
+NOTE: `TLS_DefaultCertValidator` benötigt `wincrypt.inc` – die Anwendung muss
+`% include &IncPath&Windows\wincrypt.inc` vor den `MakeObjects`-Aufrufen einbinden.
+
+NOTE: `TLS_CertProvider.FindCert` (geerbt von allen konkreten Cert-Providern) nutzt
+`CertOpenStore`/`CertFindCertificateInStore`/`CryptAcquireCertificatePrivateKey` aus
+`crypt32.lib` sowie `NCryptFreeObject` aus `ncrypt.lib` (für CNG-Schlüssel-Handles).
+Jede Anwendung die einen Cert-Provider baut, muss daher **beide** Libraries linken:
+[source,asm]
+----
+% includelib &LibPath&Windows\crypt32.lib   ; Certificate store functions
+% includelib &LibPath&Windows\ncrypt.lib    ; NCryptFreeObject (CNG key handles)
+----
+
+== TLS_Connection_Config
+
+Die `TLS_Connection_Config`-Klasse ist ein immutabler Konfigurationscontainer, der alle
+TLS-Einstellungen bündelt die eine Connection für den Handshake benötigt. Sie löst das
+Problem der verstreuten und zeitlich unsauberen TLS-Konfiguration.
+
+=== Design-Prinzipien
+
+* **Read-Only für die Connection**: Die Connection liest die Config, ändert sie aber nicht
+* **Shared möglich**: Eine Config kann über mehrere Connections geteilt werden
+* **Owned Strings**: `pTargetName` und `pCipherSuites` werden kopiert (Heap-owned)
+* **Referenced Objects**: Validator/Provider sind Referenzen (nicht owned, Lifetime extern)
+
+=== Konfigurationsfelder
+
+[cols="2,1,2"]
+|===
+| Feld | Typ | Beschreibung
+
+| `pTargetName`
+| POINTER
+| Heap-kopierter ANSI-Hostname für SNI (akzeptiert ANSI/WIDE je nach Build)
+
+| `dAllowedProtocols`
+| DWORD
+| SP_PROT_TLS1_x Bitmask
+
+| `pCipherSuites` / `dCipherSuiteCount`
+| POINTER / DWORD
+| Heap-kopiertes ALG_ID-Array
+
+| `pCertValidator`
+| POINTER
+| Referenz auf TLS_CertValidator (nicht owned). NULL = Default des TLS_Context behalten
+
+| `pClientCertProvider`
+| POINTER
+| Referenz auf TLS_ClientCertProvider
+
+| `pServerCertProvider`
+| POINTER
+| Referenz auf TLS_ServerCertProvider
+
+| `bVerifyServerName`
+| DWORD
+| TRUE/FALSE – Zertifikat CN/SAN gegen pTargetName prüfen
+
+| `bMutualAuth`
+| DWORD
+| TRUE/FALSE – Client-Zertifikat anfordern und verlangen (Server)
+|===
+
+NOTE: `ApplyTLSConfig` überträgt `dAllowedProtocols`, `bVerifyServerName` und `bMutualAuth`
+immer (auch Default-Werte), Target-Name, Validator, Provider und Cipher-Suites nur, wenn sie
+in der Config gesetzt sind.
+
+=== OnConfigureTLS Event
+
+Das `NetComProtocol.OnConfigureTLS(pConnection)` Event wird **synchron** aufgerufen,
+unmittelbar bevor der TLS-Handshake startet:
+
+* **Client**: In `NetComConnection.OnConnected`, nach TCP-Connect und vor `StartClientHandshake`
+* **Server**: In `NetComConnection.Admit`, nach IOCP-Binding und vor `StartServerHandshake`
+
+Rückgabewert:
+
+* `xax != NULL` → Pointer auf `TLS_Connection_Config`, die via `ApplyTLSConfig` auf den
+  `TLS_Context` der Connection übertragen wird
+* `xax == NULL` → Keine explizite Config, TLS_Context behält seine aktuellen Defaults
+
+Default-Implementierung in `NetComProtocol` gibt `NULL` zurück (Rückwärtskompatibilität).
+
+=== Sequenzdiagramm (Client)
+
+----
+ConnectTo
+  ├──→ NewConnection
+  │      └──→ Init → Protocol.Allocate (TLS_SChannelContext erstellen + Init!)
+  └──→ QueueConnect (async ConnectEx)
+        ... TCP connect ...
+  └──→ IOCP Completion → OnConnected
+        ├──→ Protocol.OnConfigureTLS(pConnection)  → Config abholen
+        ├──→ ApplyTLSConfig(pConfig)               → auf TLS_Context übertragen
+        ├──→ StartClientHandshake
+        ├──→ QueueReceive
+        └──→ Protocol.OnConnected
+----
+
+=== Sequenzdiagramm (Server)
+
+----
+(vorher, beim Anlegen des Acceptors: Init → Protocol.Allocate → TLS_SChannelContext + Init)
+
+AcceptEx Completion → OnAccepted
+  └──→ Protocol.OnAccepted
+        └──→ Connection.Admit(TRUE)
+              ├──→ IOCP bind
+              ├──→ Protocol.OnConfigureTLS(pConnection)  → Config abholen
+              ├──→ ApplyTLSConfig(pConfig)               → auf TLS_Context übertragen
+              ├──→ StartServerHandshake (kein InitCredentials – deferred!)
+              └──→ QueueReceive
+                    ... ClientHello empfangen ...
+              └──→ ProcessHandshakeData (erster vollständiger ClientHello-Record):
+                    ├──→ SslGetServerIdentity → SNI extrahieren
+                    ├──→ InitCredentials(INBOUND, pSNI, dSNILen)
+                    └──→ AcceptSecurityContext
+----
+
+=== Lifetime-Regeln
+
+* Die `TLS_Connection_Config` wird typischerweise im `Protocol.Init` erstellt und im
+  `Protocol.Done` zerstört
+* `pTargetName` im `TLS_Context` ist eine eigene Kopie (via `StrNewA`) – unabhängig
+  von der Config-Lifetime. Wird in `TLS_SChannelContext.Done` via `StrDispose` freigegeben.
+* Die Config muss *alle* Connections überleben, die sie verwendet haben. Nur der Target-Name
+  wird kopiert; das Cipher-Suite-Array, der Validator und die Provider werden vom TLS_Context
+  nur referenziert und auch nach `ApplyTLSConfig` noch verwendet: Server-Credentials entstehen
+  erst beim Eintreffen des ClientHello, Client-Credentials werden bei
+  `SEC_I_INCOMPLETE_CREDENTIALS` neu erzeugt. Daher die Config erst in `Protocol.Done` zerstören.
+
+== Server-seitiges SNI (Multi-vhost) – Implementiert
+
+=== Überblick
+
+Der Server extrahiert den SNI-Hostnamen aus dem ClientHello des Clients und übergibt
+ihn an den `TLS_ServerCertProvider`, damit dieser das passende Zertifikat auswählen kann.
+
+=== Implementierung
+
+Zeitpunkt: In `ProcessHandshakeData` (Server-Pfad), vor dem *ersten* `AcceptSecurityContext`-Aufruf.
+Erkennungsmerkmal: `bCredentialValid == FALSE`.
+
+----
+ProcessHandshakeData (Server, erster Aufruf)
+  │
+  ├── bCredentialValid == FALSE? (erster Aufruf)
+  │     │
+  │     ├── Erster TLS-Record vollständig? (Länge aus dem Record-Header)
+  │     │   Nein → OBJ_OK zurückgeben, auf weitere Daten warten
+  │     │   (ein großer ClientHello verteilt sich oft auf mehrere TCP-Segmente;
+  │     │    unvollständig würde SslGetServerIdentity kein SNI finden)
+  │     │
+  │     ├── SslGetServerIdentity(pData, dDataSize, &pSNI, &dSNILen, 0)
+  │     │   (extrahiert SNI aus ClientHello-Rohdaten im Reassembly-Buffer)
+  │     │
+  │     ├── InitCredentials(SECPKG_CRED_INBOUND, pSNI, dSNILen)
+  │     │   (ruft GetServerCert mit SNI-Info auf → Zertifikat auswählen)
+  │     │
+  │     └── Bei Fehler: → @@HandshakeFailed (OnHandshakeFailed erhält z.B.
+  │         TLS_SERVER_CERT_REQUIRED / TLS_SERVER_CERT_NOT_PROVIDED)
+  │
+  └── AcceptSecurityContext (normaler Handshake-Pfad)
+----
+
+=== SslGetServerIdentity
+
+* Prototype: `Code\Inc\Windows\schannel.inc`
+* Linken gegen: `schannel.lib`
+* Aufruf: `invoke SslGetServerIdentity, pData, dDataSize, addr pSNI, addr dSNILen, 0`
+* Rückgabe-Pointer zeigt *direkt in den Reassembly-Buffer* (keine Allokation!)
+* Der String ist *NICHT null-terminiert* (Länge in dSNILen)
+* SEC_E_OK + dSNILen > 0 = SNI gefunden
+* SEC_E_OK + dSNILen == 0 = kein SNI im ClientHello (Client verwendete IP-Adresse)
+* Minimum: Windows 8 / Server 2012
+
+IMPORTANT: IP-Adressen (127.0.0.1, 192.168.x.x etc.) erzeugen *kein* SNI!
+RFC 6066: "Literal IPv4 and IPv6 addresses are not permitted in HostName."
+
+=== GetServerCert Signatur
+
+[source,asm]
+----
+VirtualAbstract  GetServerCert, POINTER, DWORD  ; pSNIHostname (ANSI, nicht null-terminiert), dSNILen
+----
+
+* `pSNIHostname` = ANSI-String, zeigt in den Reassembly-Buffer, NICHT null-terminiert
+* `dSNILen` = Länge in Bytes (0 wenn kein SNI vorhanden)
+* Bei `dSNILen == 0`: Fallback auf Default-Zertifikat (wie bisher)
+* Bei `dSNILen > 0`: Zertifikat basierend auf dem Hostnamen auswählen
+
+=== Architektur-Entscheidung: InitCredentials verschoben
+
+`StartServerHandshake` ruft `InitCredentials` *nicht mehr* auf. Stattdessen wird
+`InitCredentials` beim ersten Aufruf von `ProcessHandshakeData` (Server-Pfad)
+ausgeführt — *nach* der SNI-Extraktion. Dies ermöglicht die Zertifikatsauswahl
+basierend auf dem SNI-Hostnamen.
+
+Client-seitig ist `InitCredentials` unverändert in `StartClientHandshake` (wird mit
+`NULL, 0` als SNI-Parameter aufgerufen).
+
+=== Anwendung (Server – Multi-vhost Provider)
+
+[source,asm]
+----
+Method MyMultiVhostProvider.GetServerCert, uses xbx xsi, pSNIHostname:POINTER, dSNILen:DWORD
+  SetObject xsi
+  ; pSNIHostname vergleichen und passendes Zertifikat laden
+  ; Bei dSNILen == 0: Default-Zertifikat verwenden
+  ...
+MethodEnd
+----
+
+== Certificate Provider Hierarchie
+
+Die Zertifikats-Provider teilen sich eine gemeinsame Basisklasse `TLS_CertProvider`, die den
+Suchzustand und die Windows-Store-Lookup-Logik kapselt. Client- und Server-Provider sind zwei
+abstrakte Zwischenklassen, die nur ihre jeweilige `GetXxxCert`-Signatur festlegen.
+
+----
+TLS_CertProvider                     (Suchkriterien + Store-Lookup FindCert)
+  ├── TLS_ClientCertProvider         (abstrakt: GetClientCert)
+  │     └── TLS_DefaultClientCertProvider   (FindCert, Default-Scope CurrentUser)
+  └── TLS_ServerCertProvider         (abstrakt: GetServerCert mit SNI)
+        └── TLS_DefaultServerCertProvider   (FindCert, Default-Scope LocalMachine)
+----
+
+=== Geerbte Konfiguration und Lookup
+
+`TLS_CertProvider` stellt folgende Methoden bereit, die alle abgeleiteten Provider erben:
+
+[cols="1,3"]
+|===
+| Methode | Zweck
+
+| `SetSearchCriteria, dSearchType, pSearchValue`
+| Suchtyp (`TLS_SEARCH_BY_SUBJECT` / `_THUMBPRINT` / `_SERIAL`) und Suchwert setzen.
+
+| `SetStoreName, pStoreName`
+| Store-Name (Default "MY").
+
+| `SetStoreScope, dStoreScope`
+| Store-Location (`CERT_SYSTEM_STORE_CURRENT_USER` / `_LOCAL_MACHINE`).
+
+| `FindCert`
+| Öffnet den Store schreibgeschützt (`CERT_STORE_READONLY_FLAG or CERT_STORE_OPEN_EXISTING_FLAG`,
+  Scope aus `dStoreScope`; so auch ohne Admin-Rechte nutzbar), sucht das Zertifikat, prüft den Private Key
+  und gibt das `CERT_CONTEXT` zurück (oder NULL). Parameterlos — nutzt die Instanzfelder.
+|===
+
+=== Empfohlener Ableitungspunkt für eigene Store-basierte Provider
+
+Ein eigener Provider, der Zertifikate ebenfalls aus einem Windows-Store lädt, sollte von
+`TLS_ClientCertProvider` bzw. `TLS_ServerCertProvider` ableiten und in seiner `GetXxxCert`-Methode
+`ACall xsi.FindCert` aufrufen. Suchkriterien und Store-Scope werden vorher per `SetSearchCriteria`
+/ `SetStoreScope` konfiguriert (z.B. im eigenen `Init`).
+
+NOTE: `FindCert` liefert immer ein Windows-`CERT_CONTEXT`, da `TLS_SChannelContext` dieses direkt
+an `AcquireCredentialsHandle` (via `SCHANNEL_CRED.paCred`) übergibt. Provider, die aus anderen
+Quellen laden (z.B. PEM-Dateien), müssen ihr Zertifikat entsprechend in ein `CERT_CONTEXT`
+konvertieren, bevor sie es zurückgeben.
+
+=== Ladereihenfolge
+
+`TLS_CertProvider` muss per `MakeObjects` **vor** `TLS_ClientCertProvider` /
+`TLS_ServerCertProvider` geladen werden (beide erben von ihm). Andernfalls:
+`Symbol not defined: TPL_OA_TLS_CertProvider`.
