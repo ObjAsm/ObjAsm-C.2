@@ -39,6 +39,10 @@ MakeObjects Primer, Stream, Streamable, Collection, SortedCollection
 MakeObjects SortedDataCollection, DataCollection, XWCollection
 MakeObjects Vector, DataPool, StopWatch
 
+; TLS base objects: load BEFORE NetCom (without TLS all TLS lines are omitted, NetCom then
+; contains no TLS code)
+MakeObjects TLS_Context, TLS_Connection_Config, TLS_CertValidator
+
 ; NetCom core
 MakeObjects NetCom                             ; Engine, connection, protocol, pools
 

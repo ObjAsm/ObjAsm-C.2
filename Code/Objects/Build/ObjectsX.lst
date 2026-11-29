@@ -132,6 +132,7 @@ IAT_Hook
 WebTextTranslator
 
 TLS_CertValidator
+TLS_Connection_Config
 TLS_CertProvider
 TLS_ClientCertProvider
 TLS_ServerCertProvider

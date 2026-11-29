@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      NetCom.inc
 ; Author:     G. Friedrich
-; Version:    C.1.1
+; Version:    C.1.2
 ; Purpose:    ObjAsm object cluster. Support of NetCom objects.
 ; Links:      - http://www.codeproject.com/KB/IP/jbsocketserver3.aspx
 ;             - http://msdn.microsoft.com/en-us/library/ms741394(VS.85).aspx
@@ -39,6 +39,11 @@
 ;
 ;             ServiceNames: look at %WINDIR%\system32\drivers\etc\services
 ;
+;             Version C.1.2, November 2026
+;               - TLS_Context and TLS_Connection_Config are included as definitions only
+;                 (VirtualObjects: no code, no templates) unless the application loaded them
+;                 before NetCom. NetCom without TLS links no TLS code. TLS_CertValidator is no
+;                 longer included by NetCom.
 ;             Version C.1.1, November 2026
 ;               - NetComSupervisor: dHandshakeTimeout (TLS initial handshake deadline).
 ;               - NetComProtocol: dMaxRcvBuffered (receive limit per connection).
@@ -929,9 +934,27 @@ endm
 
 ; ==================================================================================================
 
-include TLS_Connection_Config.inc   ; Immutable TLS configuration container
-include TLS_Context.inc             ; Abstract TLS base class (required by NetComConnection)
-include TLS_CertValidator.inc       ; Abstract certificate validator base class
+; NetCom uses TLS_Context and TLS_Connection_Config only through instance pointers (virtual
+; methods and data members). An application that uses TLS loads both objects (and the other TLS
+; objects) before NetCom. Otherwise only their definitions are included here: no TLS code and no
+; templates end up in the application or in NetCom.lib.
+??NetComMakeTempl = MAKETEMPL                           ; VirtualObjects sets MAKETEMPL = TRUE
+??NetComTlsVirtual = FALSE
+??NetComTlsObj CatStr ??ObjPfx, <TLS_Context>
+%ifndef ??NetComTlsObj
+  VirtualObjects TLS_Context
+  ??NetComTlsVirtual = TRUE
+endif
+??NetComTlsObj CatStr ??ObjPfx, <TLS_Connection_Config>
+%ifndef ??NetComTlsObj
+  VirtualObjects TLS_Connection_Config
+  ??NetComTlsVirtual = TRUE
+endif
+MAKETEMPL = ??NetComMakeTempl
+if ??NetComTlsVirtual
+  ??NetComTlsDefsOnly = TRUE                            ; A later TLS_Context load reports an error
+endif
+
 include NetComAddrCollection.inc    ; Collection for handling of NETCOMADDR structures
 include NetComProtocol.inc          ; Base object for handling of Network Events
 include NetComIOJobPool.inc         ; Object for recycling of NetComIOJob objects

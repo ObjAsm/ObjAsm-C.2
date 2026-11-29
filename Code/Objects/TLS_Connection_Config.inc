@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Connection_Config.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.0
+; Version:    C.2.1
 ; Purpose:    Immutable TLS configuration container for NetCom connections.
 ;             Bundles all TLS settings needed by a connection for the handshake phase.
 ;             Read-Only from the connection's perspective. Can be shared across multiple
@@ -9,11 +9,18 @@
 ; Notes:      - pTargetName and pCipherSuites are OWNED (heap-copied, freed in Done).
 ;             - pCertValidator, pClientCertProvider, pServerCertProvider are NOT owned
 ;               (references to external objects/templates managed by the application).
-;             - Included automatically via NetCom.inc (Framework dependency).
+;             - Applications that use TLS load it before NetCom (MakeObjects or LoadObjects);
+;               NetCom itself includes only its definition.
+;             Version C.2.1
+;               - Own library (TLS_Connection_Config.asm), no longer compiled into NetCom.
 ;             Version C.2.0
 ;               - Initial release.
 ; ==================================================================================================
 
+
+ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (definitions only)
+  @Err <TLS_Connection_Config Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom>
+endif
 
 Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   RedefineMethod  Init,                 POINTER

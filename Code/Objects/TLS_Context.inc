@@ -7,7 +7,8 @@
 ;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
-; Notes:      This file requires the NetCom framework objects to be loaded.
+; Notes:      Applications that use TLS load this object before NetCom (MakeObjects or LoadObjects);
+;             NetCom itself includes only its definition, so NetCom without TLS links no TLS code.
 ;             Version C.2.4
 ;               - Error messages translated to English.
 ;             Version C.2.3
@@ -102,6 +103,10 @@ endif
 ; Notes:      Virtual abstract methods must be overridden by derived classes.
 ;             Configuration methods (SetAllowedProtocols, SetAllowedCipherSuites) enforce
 ;             protection: they return an error if called while a handshake is active.
+
+ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (definitions only)
+  @Err <TLS_Context Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom>
+endif
 
 Object TLS_Context, TLS_ContextID, Primer
   ; --- Abstract methods (must be implemented by derived classes) ---

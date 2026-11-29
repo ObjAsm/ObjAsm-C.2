@@ -82,6 +82,7 @@ MakeObjects WinPrimer, Window, Button, Hyperlink        ;Basic windowing control
 MakeObjects Dialog, DialogModal, DialogAbout            ;Dialog-related classes
 MakeObjects DataPool                                    ;Data pool support
 MakeObjects WinApp, SdiApp                              ;Windows application base classes
+MakeObjects TLS_Context, TLS_Connection_Config, TLS_CertValidator  ;TLS base objects, before NetCom
 MakeObjects NetCom                                      ;NetCom networking framework
 MakeObjects TLS_CertProvider
 MakeObjects TLS_ClientCertProvider, TLS_ServerCertProvider, TLS_SChannelContext, TLS_DefaultCertValidator

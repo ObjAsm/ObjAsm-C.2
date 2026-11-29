@@ -552,17 +552,21 @@ Intern konvertiert der Validator den ANSI-Hostnamen via `StrA2NewStrW` nach WIDE
 (erforderlich für `SSL_EXTRA_CERT_CHAIN_POLICY_PARA.pwszServerName`) und gibt den
 WIDE-String nach der Prüfung via `StrDispose` frei.
 
-== Framework-Abhängigkeiten (NetCom.inc includes)
+== Framework-Abhängigkeiten und Ladereihenfolge
 
-`NetCom.inc` inkludiert automatisch:
+NetCom ruft `TLS_Context` und `TLS_Connection_Config` nur über Instanzzeiger auf (virtuelle
+Methoden und Datenfelder). `NetCom.inc` bindet deshalb nur ihre Definitionen ein
+(`VirtualObjects`, ohne Code und ohne Templates), solange die Anwendung sie nicht vorher geladen
+hat; `TLS_CertValidator` bindet NetCom gar nicht ein. Eine Anwendung ohne TLS enthält damit
+keinen Code der TLS-Klassen, und `NetCom.lib` auch nicht.
 
-* `TLS_Connection_Config.inc` → Immutable TLS-Konfigurationscontainer
-* `TLS_Context.inc` → Abstrakte TLS-Basisklasse
-* `TLS_CertValidator.inc` → Abstrakte Validator-Basisklasse
+Eine Anwendung mit TLS lädt die drei TLS-Basisobjekte **vor** `NetCom`:
 
-Anwendungen die `MakeObjects NetCom` verwenden, bekommen diese automatisch.
+* `TLS_Context` → Abstrakte TLS-Basisklasse
+* `TLS_Connection_Config` → Immutable TLS-Konfigurationscontainer
+* `TLS_CertValidator` → Abstrakte Validator-Basisklasse
 
-Folgende TLS-Objekte müssen **explizit** per `MakeObjects` geladen werden:
+Danach `NetCom` und die übrigen TLS-Objekte:
 
 * `TLS_DefaultCertValidator` → Default-Implementierung der Zertifikatsvalidierung
 * `TLS_CertProvider` → Gemeinsame Basisklasse der Cert-Provider (Suchkriterien + Store-Lookup)
@@ -570,12 +574,18 @@ Folgende TLS-Objekte müssen **explizit** per `MakeObjects` geladen werden:
 * `TLS_ServerCertProvider` → Server-Zertifikats-Provider Basisklasse (erbt von TLS_CertProvider)
 * `TLS_SChannelContext` → SChannel/SSPI-Implementierung
 
+Das gilt für `MakeObjects` (Quelltext) wie für `LoadObjects` (vorkompilierte Libraries). Wird
+`TLS_Context` oder `TLS_Connection_Config` erst nach `NetCom` geladen, bricht der Assembler mit
+`TLS_Context Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom`
+ab.
+
 IMPORTANT: `TLS_CertProvider` muss **vor** `TLS_ClientCertProvider` und `TLS_ServerCertProvider`
 geladen werden, da beide von ihm erben. Andernfalls: `Symbol not defined: TPL_OA_TLS_CertProvider`.
 
 Beispiel (Anwendung):
 [source,asm]
 ----
+MakeObjects TLS_Context, TLS_Connection_Config, TLS_CertValidator   ; vor NetCom
 MakeObjects NetCom
 MakeObjects TLS_CertProvider
 MakeObjects TLS_ClientCertProvider, TLS_ServerCertProvider, TLS_DefaultCertValidator

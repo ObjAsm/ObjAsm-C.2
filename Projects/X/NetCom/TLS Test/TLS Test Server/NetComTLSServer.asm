@@ -80,6 +80,7 @@ MakeObjects WinPrimer, Window, Button, Hyperlink
 MakeObjects Dialog, DialogModal, DialogAbout
 MakeObjects WinApp, SdiApp
 
+MakeObjects TLS_Context, TLS_Connection_Config, TLS_CertValidator  ;TLS base objects, before NetCom
 MakeObjects NetCom                                      ;NetCom networking framework
 MakeObjects TLS_CertProvider
 MakeObjects TLS_ClientCertProvider, TLS_ServerCertProvider, TLS_DefaultCertValidator

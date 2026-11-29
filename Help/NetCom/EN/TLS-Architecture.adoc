@@ -550,23 +550,31 @@ Internally the validator converts the ANSI host name to WIDE via `StrA2NewStrW` 
 `SSL_EXTRA_CERT_CHAIN_POLICY_PARA.pwszServerName`) and frees the WIDE string via `StrDispose`
 after the check.
 
-== Framework Dependencies (NetCom.inc includes)
+== Framework Dependencies and Load Order
 
-`NetCom.inc` automatically includes:
+NetCom calls `TLS_Context` and `TLS_Connection_Config` only through instance pointers (virtual
+methods and data members). `NetCom.inc` therefore includes only their definitions
+(`VirtualObjects`, no code and no templates) unless the application loaded them before;
+`TLS_CertValidator` is not included by NetCom at all. An application without TLS thus contains
+no code of the TLS classes, and neither does `NetCom.lib`.
 
-* `TLS_Connection_Config.inc` → immutable TLS configuration container
-* `TLS_Context.inc` → abstract TLS base class
-* `TLS_CertValidator.inc` → abstract validator base class
+An application with TLS loads the three TLS base objects **before** `NetCom`:
 
-Applications that use `MakeObjects NetCom` get these automatically.
+* `TLS_Context` → abstract TLS base class
+* `TLS_Connection_Config` → immutable TLS configuration container
+* `TLS_CertValidator` → abstract validator base class
 
-The following TLS objects must be loaded **explicitly** with `MakeObjects`:
+Then `NetCom` and the other TLS objects:
 
 * `TLS_DefaultCertValidator` → default implementation of the certificate validation
 * `TLS_CertProvider` → common base class of the cert providers (search criteria + store lookup)
 * `TLS_ClientCertProvider` → client certificate provider base class (inherits from TLS_CertProvider)
 * `TLS_ServerCertProvider` → server certificate provider base class (inherits from TLS_CertProvider)
 * `TLS_SChannelContext` → SChannel/SSPI implementation
+
+This applies to `MakeObjects` (source) as well as to `LoadObjects` (precompiled libraries). If
+`TLS_Context` or `TLS_Connection_Config` is loaded after `NetCom`, the assembler stops with
+`TLS_Context Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom`.
 
 IMPORTANT: `TLS_CertProvider` must be loaded **before** `TLS_ClientCertProvider` and
 `TLS_ServerCertProvider`, because both inherit from it. Otherwise:
@@ -575,6 +583,7 @@ IMPORTANT: `TLS_CertProvider` must be loaded **before** `TLS_ClientCertProvider`
 Example (application):
 [source,asm]
 ----
+MakeObjects TLS_Context, TLS_Connection_Config, TLS_CertValidator   ; before NetCom
 MakeObjects NetCom
 MakeObjects TLS_CertProvider
 MakeObjects TLS_ClientCertProvider, TLS_ServerCertProvider, TLS_DefaultCertValidator
