@@ -118,6 +118,10 @@ Chart
 ChartXY
 ChartBar
 
+D3Engine
+
+Database
+
 ElasticSkin
 SkinnedDialogAbout
 SkinnedMsgBox
