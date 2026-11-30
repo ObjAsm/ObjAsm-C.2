@@ -702,4 +702,7 @@ a supervisor.
   lifecycle, locking rules
 * `Help/NetCom/EN/TLS-Architecture.adoc` — TLS layer details, chains, shutdown, SNI
 * `Help/NetCom/EN/TLS-Schema.adoc` — Developer schema (events, configuration, threading)
+* `Help/NetCom/EN/Roadmap.adoc` — Planned changes, open items, how to make changes
+* `Help/NetCom/EN/CHANGELOG.adoc` — Implemented changes
+* `Help/NetCom/EN/Proposals/` — Design proposals for future features
 * `Help/NetCom/DE/` — German version of all documents

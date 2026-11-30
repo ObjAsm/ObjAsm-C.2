@@ -867,3 +867,14 @@ konvertieren, bevor sie es zurückgeben.
 `TLS_CertProvider` muss per `MakeObjects` **vor** `TLS_ClientCertProvider` /
 `TLS_ServerCertProvider` geladen werden (beide erben von ihm). Andernfalls:
 `Symbol not defined: TPL_OA_TLS_CertProvider`.
+
+== Verwandte Dokumentation
+
+* `Help/NetCom/DE/TLS-Schema.adoc` — Entwickler-Schema (Events, Konfiguration, Threading)
+* `Help/NetCom/DE/NetCom-Architecture.adoc` — IOCP-Engine, Lifecycle, Sperr-Regeln
+* `Help/NetCom/DE/API.adoc` — API-Referenz
+* `Help/NetCom/DE/Roadmap.adoc` — geplante Änderungen an der TLS-Schicht, offene Punkte
+* `Help/NetCom/DE/CHANGELOG.adoc` — umgesetzte Änderungen
+* `Help/NetCom/DE/Proposals/` — Designvorschläge (ALPN, Session Resumption, Multi-Zertifikat,
+  Client-Zertifikat per Dialog, Renegotiation, OpenSSL-Engine, UI-Benachrichtigungen)
+* `Help/NetCom/EN/` — englische Fassung aller Dokumente

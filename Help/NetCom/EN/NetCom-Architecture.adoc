@@ -824,5 +824,8 @@ Relevant touch points:
 
 * `Help/NetCom/EN/TLS-Architecture.adoc` — TLS layer in detail
 * `Help/NetCom/EN/TLS-Schema.adoc` — developer schema (events, configuration, threading)
+* `Help/NetCom/EN/Roadmap.adoc` — planned changes, open items, how to make changes
+* `Help/NetCom/EN/CHANGELOG.adoc` — implemented changes
+* `Help/NetCom/EN/Proposals/` — design proposals for future features
 * `Help/NetCom/EN/API.adoc` — API reference
 * `Help/NetCom/DE/` — German version of all documents

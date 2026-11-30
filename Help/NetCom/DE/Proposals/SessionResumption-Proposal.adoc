@@ -1,0 +1,454 @@
+= TLS Session Resumption / Session Tickets — Designvorschlag
+:author: ObjAsm
+:revdate: 2026-11-30
+:toc:
+
+== Status
+
+Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
+Client-seitig einfach umsetzbar. Server-seitig erfordert Architekturänderung
+(Credential-Handle-Sharing).
+
+== Aktueller Stand
+
+Der Session-Cache ist explizit deaktiviert:
+
+[source,asm]
+----
+mov SchannelCred.dwSessionLifespan, 1   ; Minimal lifespan → effektiv deaktiviert
+----
+
+Grund: Vermeidung von `SEC_E_INVALID_TOKEN` bei Reconnects wenn der alte
+Security-Context nicht mehr existiert.
+
+== Motivation
+
+Ohne Resumption erfordert jede neue TLS-Verbindung einen vollständigen Handshake:
+
+* TLS 1.2: 2 Roundtrips (Client Hello → Server Hello+Cert → Key Exchange → Finished)
+* TLS 1.3: 1 Roundtrip (aber kryptographisch aufwändig)
+
+Mit Resumption:
+
+* TLS 1.2 Session-ID: 1 Roundtrip (abbreviated handshake)
+* TLS 1.2 Session Tickets: 1 Roundtrip (kein Server-State nötig)
+* TLS 1.3 PSK: 1 Roundtrip (oder 0-RTT mit Early Data)
+
+Relevant für Clients die häufig denselben Server kontaktieren
+(HTTP-Keepalive-Pools, Reconnects, API-Clients).
+
+== Wie SChannel Session Resumption steuert
+
+=== SCHANNEL_CRED.dwSessionLifespan
+
+* `0` = System-Default (10 Stunden)
+* `1` = Effektiv deaktiviert (1ms Lifetime)
+* `>1` = Session-Cache Lifetime in Millisekunden
+
+=== Verhalten
+
+* Session-Cache ist *prozess-global* (nicht pro Credential-Handle)
+* SChannel speichert Session-IDs / Tickets automatisch
+* Bei erneutem Connect zum selben Server versucht ISC automatisch Resumption
+* Kein expliziter API-Aufruf nötig — transparent
+* Bei fehlgeschlagener Resumption: automatischer Fallback auf Full-Handshake
+
+== Vorgeschlagenes Design (Client-seitig)
+
+=== Neue Felder
+
+In `TLS_Connection_Config`:
+[source,asm]
+----
+DefineVariable  dSessionLifespan,   DWORD,    0     ; 0 = System-Default (10h)
+                                                    ; 1 = Deaktiviert
+                                                    ; >1 = Custom Lifetime in ms
+----
+
+In `TLS_SChannelContext`:
+[source,asm]
+----
+DefineVariable  dSessionLifespan,   DWORD,    1     ; Default: Deaktiviert (Rückwärtskompatibilität)
+----
+
+=== Neue Methoden in TLS_Connection_Config
+
+[source,asm]
+----
+VirtualMethod   SetSessionResumption, DWORD    ; dLifespanMs (0=default, 1=off, >1=custom)
+VirtualMethod   GetSessionResumption           ; Return: eax = dLifespanMs
+----
+
+=== Änderung in ApplyConfig (TLS_SChannelContext)
+
+[source,asm]
+----
+; Nach den anderen Feld-Übertragungen (xbx -> Config, xsi -> Context):
+OCall xbx::TLS_Connection_Config.GetSessionResumption
+mov [xsi].dSessionLifespan, eax
+----
+
+NOTE: Bis 2026-11-30 übertrug `NetComConnection.ApplyTLSConfig` die Config; seitdem macht das
+`TLS_Context.ApplyConfig` im Kontext selbst. NetCom muss für Session Resumption nicht geändert
+werden.
+
+=== Änderung in InitCredentials
+
+[source,asm]
+----
+; Im Client-Branch, nach SchannelCred.dwFlags:
+m2m SchannelCred.dwSessionLifespan, [xsi].dSessionLifespan, eax
+----
+
+=== Anwendung
+
+[source,asm]
+----
+; Client mit Session Resumption (Standard-Lebensdauer 10h):
+OCall pConfig::TLS_Connection_Config.SetSessionResumption, 0
+
+; Client ohne Session Resumption (wie bisher, Default):
+OCall pConfig::TLS_Connection_Config.SetSessionResumption, 1
+
+; Client mit 5 Minuten Session-Cache:
+OCall pConfig::TLS_Connection_Config.SetSessionResumption, 300000
+----
+
+== Server-seitig: Warum aufwändig
+
+Server-seitige Session Resumption erfordert dass der *Credential-Handle geteilt* wird
+zwischen allen Connections die dasselbe Zertifikat verwenden. SChannel cached Sessions
+pro Credential-Handle.
+
+=== Problem
+
+Aktuell wird `InitCredentials` *pro Connection* aufgerufen (wegen SNI — jede Connection
+könnte ein anderes Zertifikat brauchen). Das erzeugt pro Connection einen neuen
+Credential-Handle. SChannel kann Sessions nur resumieren wenn derselbe Handle
+wiederverwendet wird.
+
+=== Lösungsansatz (nicht trivial)
+
+Ein *Credential-Cache* der pro (Zertifikat + Protokoll-Bitmask)-Kombination einen
+gemeinsamen Credential-Handle vorhält:
+
+[source]
+----
+CredentialCache:
+  Key = Hash(pCertContext + dAllowedProtocols + dwFlags)
+  Value = hCredential + RefCount + LastUsed
+
+InitCredentials (Server):
+  GetServerCert(pSNI, dSNILen) → pCertContext
+  lookup = CredentialCache.Find(pCertContext, dProtocols, dwFlags)
+  if found:
+    → Shared hCredential verwenden (RefCount++)
+  else:
+    → AcquireCredentialsHandle → neuen Eintrag im Cache
+----
+
+Dies erfordert:
+
+* Thread-sichere Cache-Datenstruktur (HashMap oder SortedCollection mit CritSect)
+* Referenz-Zählung pro Credential-Handle
+* Eviction-Policy (z.B. LRU oder nach Timeout)
+* Anpassung von `TLS_SChannelContext.Done` — darf `FreeCredentialsHandle` nur bei RefCount==0 aufrufen
+
+=== Vorhandene Framework-Datenstrukturen
+
+[cols="2,1,3"]
+|===
+| Objekt | Thread-safe | Eignung
+
+| `HashMap` (abstrakt)
+| Ja (ObjLock)
+| Gute Basis — O(1) Lookup. Abstrakt, muss abgeleitet werden.
+
+| `Dictionary` (erbt HashMap)
+| Ja (ObjLock)
+| Key=String, aber Value nur DWORD — zu klein für Credential-Handle + Metadata.
+
+| `Collection` / `SortedCollection`
+| Ja (ObjLock)
+| Dynamisches Pointer-Array. Für kleine Caches (<100 Einträge) ausreichend.
+|===
+
+NOTE: `ObjLock` ist ein Opt-in Spinlock (`LockObjectAccess`/`UnlockObjectAccess`).
+Er wird nicht automatisch bei jedem Methodenaufruf aktiviert — der Aufrufer muss
+explizit locken. Für den Credential-Cache reicht das aus, da die Zugriffe
+(Insert/Search) ohnehin gekapselt werden.
+
+=== Empfohlene Implementierung: TLS_Credential Objekt + HashMap-Ableitung
+
+Statt einer flachen Struktur ein eigenständiges Objekt das den
+Credential-Lifecycle kapselt, gespeichert in einer HashMap-Ableitung:
+
+[source,asm]
+----
+; Das Credential-Objekt kapselt einen einzelnen SSPI Credential-Handle
+Object TLS_Credential, TLS_CredentialID, Primer
+  RedefineMethod    Init,             POINTER, POINTER, DWORD, DWORD
+                                      ; pOwner, pCertContext, dProtocols, dFlags
+  RedefineMethod    Done
+  VirtualMethod     AddRef                              ; lock inc dRefCount
+  VirtualMethod     Release                             ; lock dec dRefCount, Return TRUE wenn 0
+  VirtualMethod     GetHandle                           ; Return: addr hCredential (SecHandle)
+  VirtualMethod     IsMatch,          POINTER, DWORD, DWORD
+                                      ; pHostname, dProtocols, dFlags → TRUE/FALSE
+
+  DefineVariable    hCredential,      SecHandle,  {}    ; Der SSPI Credential-Handle
+  DefineVariable    bValid,           DWORD,      FALSE ; AcquireCredentialsHandle erfolgreich?
+  DefineVariable    dRefCount,        DWORD,      0     ; Aktive Connections (atomar)
+  DefineVariable    pHostname,        POINTER,    NULL  ; Key: ANSI-Hostname (owned)
+  DefineVariable    dProtocols,       DWORD,      0     ; SP_PROT_TLS1_x Bitmask
+  DefineVariable    dFlags,           DWORD,      0     ; SCH_USE_STRONG_CRYPTO etc.
+  DefineVariable    qLastUsed,        QWORD,      0     ; FILETIME für Eviction
+ObjectEnd
+----
+
+Init führt `AcquireCredentialsHandle` aus (die aktuelle `InitCredentials`-Logik),
+Done ruft `FreeCredentialsHandle` auf. AddRef/Release verwalten den RefCount atomar
+(`lock inc` / `lock dec`).
+
+[source,asm]
+----
+; Der Cache erbt von HashMap — TLS_Credential-Pointer sind die Items.
+; HashMap bringt bereits ObjLock (Thread-Safety) und O(1) Lookup mit.
+Object TLS_CredentialCache, TLS_CredentialCacheID, HashMap
+  RedefineMethod    Init,             POINTER, DWORD    ; pOwner, dInitialBuckets
+  RedefineMethod    Done
+  RedefineMethod    Delete,           POINTER           ; pHostname
+  RedefineMethod    GetItemKey,       POINTER           ; → pCredential.pHostname
+  RedefineMethod    Hash,             POINTER           ; FNV-1a auf Hostname
+  RedefineMethod    OnCollision,      XWORD             ; Open addressing
+  RedefineMethod    Search,           POINTER           ; Suche per Hostname
+
+  VirtualMethod     Acquire,          POINTER, POINTER, DWORD, DWORD
+                                      ; pCertContext, pHostname, dProtocols, dFlags
+                                      ; Return: → TLS_Credential (AddRef bereits gemacht)
+  VirtualMethod     ReleaseCredential,POINTER           ; → TLS_Credential (RefCount--)
+  VirtualMethod     Evict                               ; RefCount==0 + Timeout → Destroy
+
+  DefineVariable    dEvictTimeout,    DWORD,    300000  ; 5 Minuten in ms
+ObjectEnd
+----
+
+=== Vererbungsbaum
+
+----
+HashMap (ObjAsm, ObjLock für Thread-Safety)
+  └── TLS_CredentialCache
+        - Hash: FNV-1a auf pCredential.pHostname
+        - GetItemKey: → pCredential.pHostname
+        - Search: Hostname + Protocols + Flags vergleichen
+        - Items im HashMap: Pointer auf TLS_Credential Objekte (Heap)
+----
+
+=== Ablauf
+
+[source]
+----
+InitCredentials (Server, mit Cache):
+  GetServerCert(pSNI, dSNILen) → pCertContext
+  LockObjectAccess Cache
+  credential = Cache.Acquire(pCertContext, pHostname, dProtocols, dFlags)
+    intern:
+      Search(pHostname) → vorhandenes TLS_Credential?
+      if match (Hostname + Protocols + Flags gleich):
+        → credential.AddRef, return
+      else:
+        → New TLS_Credential
+        → credential.Init(pCertContext, dProtocols, dFlags)  ; AcquireCredentialsHandle
+        → Cache.Insert(credential)
+        → credential.AddRef, return
+  UnlockObjectAccess Cache
+  → TLS_SChannelContext speichert Pointer auf TLS_Credential (nicht eigenen Handle!)
+
+TLS_SChannelContext.Done (mit Cache):
+  if pCredential != NULL:
+    Cache.ReleaseCredential(pCredential)  ; RefCount--
+    ; KEIN FreeCredentialsHandle hier! Cache räumt bei Evict auf.
+
+Supervisor / Timer:
+  Cache.Evict  ; Durchläuft Items, Destroy bei RefCount==0 + Timeout abgelaufen
+----
+
+=== Vorteile
+
+* O(1) Credential-Lookup per Hostname (HashMap)
+* Thread-safe via geerbtem ObjLock (Spinlock, nicht CritSect — schnell bei wenig Contention)
+* Credential-Logik (`AcquireCredentialsHandle`, Cert-Handling) komplett im `TLS_Credential` gekapselt
+* RefCount atomar — minimales Locking bei normalem Betrieb
+* Eviction entkoppelt von Connection-Lifecycle
+* Erweiterbar: `TLS_Credential.Refresh` bei Zertifikatswechsel
+
+=== Aufwand
+
+Geschätzt: Mittlerer Aufwand (neues Objekt `TLS_CredentialCache`, Umbau von InitCredentials,
+Thread-Safety). Sinnvoll erst wenn ein konkreter Multi-Connection-Server mit Performance-
+Anforderungen gebaut wird.
+
+== Empfehlung
+
+* *Client-seitig:* `dwSessionLifespan` konfigurierbar machen UND Credential-Handle
+  über den `TLS_CredentialCache` teilen. Ohne Credential-Sharing erstellt jede Connection
+  einen eigenen Handle und SChannel kann keine Session-Resumption durchführen.
+  Der Cache-Key ist hier der TargetName + Protocols + Flags.
+* *Server-seitig:* Identisches Design. Der Cache-Key ist das Zertifikat (per Hostname/SNI)
+  + Protocols + Flags.
+* *Testing:* Über Wireshark verifizierbar — bei erfolgreicher Resumption fehlt der
+  Certificate-Exchange im Handshake und der Handshake ist kürzer (1 statt 2 Roundtrips).
+
+== Testszenario
+
+=== Voraussetzungen
+
+* `TLS_CredentialCache` implementiert und aktiv
+* `dwSessionLifespan` auf 0 (System-Default) oder > 1 gesetzt
+* Wireshark mitschneiden auf dem Testport
+
+=== Test 1: Client-seitige Session Resumption
+
+[source]
+----
+1. Client verbindet zu Server (openssl s_server oder ObjAsm TLS Test Server)
+   → Wireshark: Vollständiger Handshake (ClientHello, ServerHello, Certificate, ...)
+   → Handshake-Pakete: ~4-6 Pakete
+
+2. Client trennt Verbindung (Disconnect)
+   → close_notify Exchange
+
+3. Client verbindet ERNEUT zum selben Server (gleicher Hostname)
+   → Wireshark: Abgekürzter Handshake (ClientHello mit Session-ID/Ticket)
+   → KEIN Certificate-Exchange!
+   → Handshake-Pakete: ~2-3 Pakete (deutlich weniger)
+
+Verifikation in Wireshark:
+  - Zweiter Handshake: "Session ID" im ClientHello ist nicht leer
+  - Server antwortet mit "Abbreviated Handshake" (kein Certificate-Paket)
+  - Oder: "Session Ticket" Extension im ClientHello vorhanden
+----
+
+=== Test 2: Credential-Sharing verifizieren
+
+[source]
+----
+1. Client öffnet 5 Connections gleichzeitig zum selben Server
+   → Alle 5 verwenden denselben Credential-Handle (aus Cache)
+   → RefCount im TLS_Credential == 5
+
+2. 3 Connections trennen
+   → RefCount == 2
+   → Credential-Handle bleibt im Cache (nicht freigegeben)
+
+3. Alle Connections trennen
+   → RefCount == 0
+   → Credential bleibt im Cache (Eviction-Timeout noch nicht abgelaufen)
+
+4. Nach Eviction-Timeout (5 Min):
+   → Cache.Evict entfernt das TLS_Credential
+   → FreeCredentialsHandle wird aufgerufen
+
+Verifikation per Debug:
+  - DbgDec RefCount nach jeder Connect/Disconnect-Operation
+  - Nur EIN AcquireCredentialsHandle-Aufruf für alle 5 Connections
+----
+
+=== Test 3: Verschiedene Ziele (kein Sharing)
+
+[source]
+----
+1. Client verbindet zu server-a.example.com
+   → Neues TLS_Credential (AcquireCredentialsHandle)
+
+2. Client verbindet zu server-b.example.com
+   → Neues TLS_Credential (zweiter AcquireCredentialsHandle)
+   → Cache enthält 2 Einträge
+
+3. Client verbindet erneut zu server-a.example.com
+   → Vorhandenes TLS_Credential aus Cache (kein AcquireCredentialsHandle!)
+   → Session Resumption möglich
+
+Verifikation:
+  - Genau 2 AcquireCredentialsHandle-Aufrufe für 3 Connections
+  - Wireshark: Dritte Verbindung hat abgekürzten Handshake
+----
+
+=== Test 4: Server-seitige Session Resumption
+
+[source]
+----
+openssl s_client -connect localhost:25774 -tls1_2 -reconnect
+
+Das Flag -reconnect baut automatisch 5 Verbindungen hintereinander auf.
+Ab der 2. Verbindung sollte Session Resumption stattfinden.
+
+Verifikation in openssl-Output:
+  "Reused, TLSv1.2, Cipher is ECDHE-RSA-AES256-GCM-SHA384"
+  (statt "New, TLSv1.2, ...")
+----
+
+=== Wichtig: Handle-Sharing ist sicher
+
+Der *Credential Handle* (aus `AcquireCredentialsHandle`) darf über mehrere
+Connections geteilt werden — er definiert nur Identität (Zertifikat + Config).
+
+Der *Context Handle* (aus `InitializeSecurityContext`/`AcceptSecurityContext`)
+darf NICHT geteilt werden — er enthält die Session-Keys und den Cipher-State.
+Jede Connection behält ihren eigenen Context Handle. Die Verschlüsselung wird
+durch Credential-Sharing nicht beeinträchtigt.
+
+== Sicherheitshinweis
+
+Session Tickets enthalten verschlüsselten Session-State. Ein kompromittierter Ticket-Key
+erlaubt die Entschlüsselung aller mit diesem Key geschützten Sessions. SChannel rotiert
+Ticket-Keys automatisch — keine Aktion auf Anwendungsseite nötig.
+
+== Abhängigkeiten zu anderen Features
+
+=== SessionResumption + MultiCertProvider (Server)
+
+Keine Kollision. Verschiedene SNI-Hostnamen erzeugen verschiedene Cache-Einträge
+(verschiedene Keys). Bei Zertifikatswechsel (Cert erneuert) muss der Cache das
+veraltete Credential erkennen und evicten (z.B. Cert-Thumbprint-Vergleich bei Acquire).
+
+=== SessionResumption + ClientCertProvider (Client)
+
+*Echte Abhängigkeit!* Ein Client kann zum selben Server mit verschiedenen Identitäten
+verbinden:
+
+* Ohne Client-Cert (anonymous)
+* Mit Client-Cert A (Service X)
+* Mit Client-Cert B (Service Y)
+
+Jede Identität erzeugt einen anderen Credential-Handle (`cCreds=0` vs. `cCreds=1` mit
+unterschiedlichen Zertifikaten). Der Cache darf diese NICHT verwechseln.
+
+*Lösung:* Der Cache-Key muss das Client-Zertifikat einbeziehen:
+
+[source]
+----
+Cache-Key = Hash(Hostname + dProtocols + dFlags + ClientCertThumbprint)
+
+Wobei ClientCertThumbprint:
+  - NULL / leer         = Anonyme Verbindung (kein Client-Cert)
+  - 20-Byte SHA-1 Hash  = Spezifisches Client-Zertifikat
+----
+
+Damit hat der Cache separate Einträge für:
+
+* `server.example.com + anonymous`
+* `server.example.com + CertA-Thumbprint`
+* `server.example.com + CertB-Thumbprint`
+
+=== Konsequenz für TLS_Credential Objekt
+
+[source,asm]
+----
+DefineVariable    pHostname,        POINTER,    NULL  ; Key-Teil 1
+DefineVariable    dProtocols,       DWORD,      0     ; Key-Teil 2
+DefineVariable    dFlags,           DWORD,      0     ; Key-Teil 3
+DefineVariable    CertThumbprint,   BYTE,       20 dup(0)  ; Key-Teil 4 (SHA-1, 0 = anonymous)
+----
+
+Die `IsMatch`-Methode vergleicht alle vier Komponenten.

@@ -828,5 +828,8 @@ Relevante Berührungspunkte:
 
 * `Help/NetCom/DE/TLS-Architecture.adoc` — TLS-Schicht im Detail
 * `Help/NetCom/DE/TLS-Schema.adoc` — Entwickler-Schema (Events, Konfiguration, Threading)
+* `Help/NetCom/DE/Roadmap.adoc` — geplante Änderungen, offene Punkte, Vorgehen bei Änderungen
+* `Help/NetCom/DE/CHANGELOG.adoc` — umgesetzte Änderungen
+* `Help/NetCom/DE/Proposals/` — Designvorschläge für zukünftige Funktionen
 * `Help/NetCom/DE/API.adoc` — API-Referenz
 * `Help/NetCom/EN/` — englische Fassung aller Dokumente

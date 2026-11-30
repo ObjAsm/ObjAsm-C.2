@@ -1,0 +1,114 @@
+= OpenSSL as an Alternative TLS Engine — Design Proposal
+:author: ObjAsm
+:revdate: 2026-11-30
+:toc:
+
+== Status
+
+Not implemented yet. Recorded as a design proposal for a future version.
+A large, self-contained project at the `TLS_Context` level. Before implementing it, this document
+should be extended into a complete specification.
+
+== Motivation
+
+Today the only TLS engine is `TLS_SChannelContext` (Windows SChannel/SSPI). An OpenSSL based
+engine (`TLS_OpenSSLContext`) would be useful for:
+
+* Platform-independent behaviour (identical cipher selection across Windows versions)
+* Access to ciphers/features that SChannel does not offer
+* Certificates/keys directly from PEM files without the Windows certificate store
+
+== Two separate questions
+
+It is important to keep apart two things that are often mixed up:
+
+[cols="1,3"]
+|===
+| Level | Meaning
+
+| Certificate *source*
+| Where does the certificate come from (Windows store, PEM file, OpenSSL store)? →
+  Solved by deriving a CertProvider.
+
+| TLS *engine*
+| Who performs handshake / Encrypt / Decrypt (SChannel, OpenSSL)? →
+  Solved by deriving from `TLS_Context`.
+|===
+
+A PEM source with SChannel as the engine does **not** need a new engine — a provider that loads
+the PEM and converts it into a Windows `CERT_CONTEXT` is enough (see the section "Certificate
+Provider Hierarchy" in TLS-Architecture.adoc).
+
+== Engine abstraction (TLS_Context)
+
+----
+TLS_Context  (abstract: Encrypt/Decrypt/Handshake)
+├── TLS_SChannelContext   (Windows SSPI)   ← exists
+└── TLS_OpenSSLContext     (NEW)            ← own engine (BIO, SSL_CTX, SSL)
+----
+
+An OpenSSL engine would have to implement the complete handshake state machine, Encrypt/Decrypt
+and the BIO connection to the existing IOCP data path (reassembly buffer, PlaintextChain).
+
+NOTE: As of 2026-11-30 `NetComConnection` accesses the reassembly fields of `TLS_Context`
+directly (`pReassemblyBuffer`, `dReassemblyUsed`, `pDeferredExtra`) and contains the handshake
+and decrypt loops as well as the record fragmentation when sending. A second engine would have to
+serve these fields in the same way. The roadmap items O40 and O41 move the send and receive logic
+into the TLS context; they are the sensible groundwork for an OpenSSL engine. Like
+`TLS_SChannelContext`, a `TLS_OpenSSLContext` would be loaded after `NetCom`; NetCom itself only
+knows `TLS_Context` (load order: see `../TLS-Architecture.adoc`).
+
+== Provider return type: the actual coupling point
+
+Today's contract is: `GetServerCert` / `GetClientCert` return a Windows `PCCERT_CONTEXT`. That is
+SChannel specific — `TLS_SChannelContext` puts the value directly into `SCHANNEL_CRED.paCred`.
+OpenSSL works with `X509*` / `EVP_PKEY*` instead.
+
+For real engine independence the provider return type would have to be abstracted from
+`PCCERT_CONTEXT` to an **opaque credential handle** that every engine interprets itself.
+
+== Design decision: NO format enum on the provider
+
+Giving the CertProviders an enum (e.g. `dCertFormat = { SCHANNEL, OPENSSL }`) to "recognise the
+usage" was considered. This is **not recommended**:
+
+* Such an enum would be a runtime type check that replaces the type safety the ObjAsm object
+  system already provides through inheritance and the object ID (an anti-pattern, comparable to
+  `switch(type)` instead of polymorphism).
+* The *class itself* already is the marker: an OpenSSL provider is a separate derivation anyway
+  (`TLS_OpenSSLServerCertProvider`). An engine accepts the matching provider family through the
+  inheritance hierarchy, not through the value of a data field.
+* An enum would only *describe* an incompatibility instead of solving it. The actual decoupling
+  happens through the abstracted return type (see above) and the `TLS_Context` derivation.
+
+If an explicit compatibility check between provider and active engine is wanted, the idiomatic
+way is a polymorphic `VirtualMethod IsCompatibleWith, pContext` or a check of the object ID — not
+a format enum as an instance variable.
+
+An enum would only be justified if *one single* provider could return *several* formats
+(heterogeneous return). That is neither the case nor desirable — a provider should return
+exactly one format.
+
+== Summary of the required changes (rough)
+
+[cols="1,3"]
+|===
+| Area | Change
+
+| `TLS_Context.inc`
+| If needed, define the return type abstraction for credentials (opaque handle instead of CERT_CONTEXT)
+
+| `TLS_OpenSSLContext.inc/.asm`
+| New engine: SSL_CTX/SSL/BIO, handshake state machine, Encrypt/Decrypt, IOCP connection
+
+| CertProvider
+| New derivations (`TLS_OpenSSL*CertProvider`) returning X509/EVP_PKEY — NO format enum
+
+| Dependencies
+| OpenSSL libraries (libssl/libcrypto) + UASM include translations of the required APIs
+|===
+
+== Effort
+
+High. A self-contained sub-project. Only sensible when there is a concrete need for a
+platform-independent TLS engine or one other than SChannel.

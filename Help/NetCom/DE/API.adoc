@@ -699,4 +699,7 @@ TLS-Verbindung, deren Peer nie auf close_notify antwortet, schließt der `NetCom
   Lifecycle, Sperr-Regeln
 * `Help/NetCom/DE/TLS-Architecture.adoc` — TLS-Schicht Details, Chains, Shutdown, SNI
 * `Help/NetCom/DE/TLS-Schema.adoc` — Entwickler-Schema (Events, Konfiguration, Threading)
+* `Help/NetCom/DE/Roadmap.adoc` — geplante Änderungen, offene Punkte, Vorgehen bei Änderungen
+* `Help/NetCom/DE/CHANGELOG.adoc` — umgesetzte Änderungen
+* `Help/NetCom/DE/Proposals/` — Designvorschläge für zukünftige Funktionen
 * `Help/NetCom/EN/` — englische Fassung aller Dokumente
