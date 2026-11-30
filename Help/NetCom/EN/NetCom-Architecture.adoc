@@ -436,10 +436,10 @@ events of a connection, and their delivery is a precondition for the destruction
   ConnectTo returns xax = connection, edx = dConnectionId (read before the first IO)
 
 [IOCP Completion] → OnConnected / OnAccepted
-  → Client: (TLS) OnConfigureTLS → ApplyTLSConfig → StartClientHandshake
+  → Client: (TLS) OnConfigureTLS → ApplyConfig → StartClientHandshake
             → Protocol.OnConnected
   → Server: Protocol.OnAccepted → Admit(TRUE)
-            → (TLS) OnConfigureTLS → ApplyTLSConfig → StartServerHandshake
+            → (TLS) OnConfigureTLS → ApplyConfig → StartServerHandshake
             → new acceptor while the listener is open
 
 [Data Transfer] → QueueReceive / QueueSend
@@ -814,7 +814,7 @@ Relevant touch points:
 * `QueueSendTLS` → Encrypt per record + send the encrypted data
 * `FlushPendingTLS` → send the held-back data encrypted after the handshake
 * `QueueSendRaw` → unencrypted send (non-TLS and SSPI tokens)
-* `ApplyTLSConfig` → transfer the configuration from `TLS_Connection_Config`
+* `TLS_Context.ApplyConfig` → transfers the configuration from `TLS_Connection_Config` (called by `Admit` / `OnConnected`)
 * `NCC_TLS_SHUTDOWN_PENDING` → TLS shutdown life cycle (see TLS-Architecture.adoc)
 * FIN without close_notify → `OnDisconnected` with `TLS_TRUNCATED`
 * Half-close: after our close_notify the peer's data is delivered until its close_notify

@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Context.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.4
+; Version:    C.2.5
 ; Purpose:    ObjAsm TLS/SSL encryption support for the NetCom framework.
 ;             Defines TLS state constants, search type constants, error codes, and the abstract
 ;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
@@ -9,6 +9,10 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
 ; Notes:      Applications that use TLS load this object before NetCom (MakeObjects or LoadObjects);
 ;             NetCom itself includes only its definition, so NetCom without TLS links no TLS code.
+;             Version C.2.5
+;               - New abstract method ApplyConfig: transfers a TLS_Connection_Config to the
+;                 context (replaces NetComConnection.ApplyTLSConfig, NetCom no longer needs the
+;                 TLS_Connection_Config definition).
 ;             Version C.2.4
 ;               - Error messages translated to English.
 ;             Version C.2.3
@@ -105,7 +109,7 @@ endif
 ;             protection: they return an error if called while a handshake is active.
 
 ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (definitions only)
-  @Err <TLS_Context Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom>
+  @Err <TLS_Context Error: load TLS_Context before NetCom>
 endif
 
 Object TLS_Context, TLS_ContextID, Primer
@@ -123,6 +127,8 @@ Object TLS_Context, TLS_ContextID, Primer
   VirtualAbstract   Shutdown,             POINTER
                                           ; pConnection
   VirtualAbstract   GetState              ; Return in eax: TLS_STATE_xxx
+  VirtualAbstract   ApplyConfig,          POINTER
+                                          ; pTLS_Connection_Config (NULL = keep the settings)
 
   ; --- Concrete virtual methods (configuration & query) ---
   VirtualMethod     SetCertValidator,       POINTER       ; pTLS_CertValidator

@@ -438,10 +438,10 @@ Ereignisse einer Connection, und ihre Zustellung ist Voraussetzung für die Zers
   ConnectTo liefert xax = Connection, edx = dConnectionId (vor dem ersten IO gelesen)
 
 [IOCP Completion] → OnConnected / OnAccepted
-  → Client: (TLS) OnConfigureTLS → ApplyTLSConfig → StartClientHandshake
+  → Client: (TLS) OnConfigureTLS → ApplyConfig → StartClientHandshake
             → Protocol.OnConnected
   → Server: Protocol.OnAccepted → Admit(TRUE)
-            → (TLS) OnConfigureTLS → ApplyTLSConfig → StartServerHandshake
+            → (TLS) OnConfigureTLS → ApplyConfig → StartServerHandshake
             → neuer Acceptor, solange der Listener offen ist
 
 [Data Transfer] → QueueReceive / QueueSend
@@ -818,7 +818,7 @@ Relevante Berührungspunkte:
 * `QueueSendTLS` → Encrypt pro Record + Senden der verschlüsselten Daten
 * `FlushPendingTLS` → zurückgehaltene Daten nach dem Handshake verschlüsselt senden
 * `QueueSendRaw` → unverschlüsseltes Senden (Non-TLS und SSPI-Tokens)
-* `ApplyTLSConfig` → Konfiguration aus `TLS_Connection_Config` übertragen
+* `TLS_Context.ApplyConfig` → überträgt die Konfiguration aus `TLS_Connection_Config` (aus `Admit` / `OnConnected`)
 * `NCC_TLS_SHUTDOWN_PENDING` → TLS-Shutdown-Lifecycle (siehe TLS-Architecture.adoc)
 * FIN ohne close_notify → `OnDisconnected` mit `TLS_TRUNCATED`
 * Half-Close: nach unserem close_notify werden Daten des Peers bis zu seinem close_notify

@@ -9,17 +9,19 @@
 ; Notes:      - pTargetName and pCipherSuites are OWNED (heap-copied, freed in Done).
 ;             - pCertValidator, pClientCertProvider, pServerCertProvider are NOT owned
 ;               (references to external objects/templates managed by the application).
-;             - Applications that use TLS load it before NetCom (MakeObjects or LoadObjects);
-;               NetCom itself includes only its definition.
+;             - NetCom does not use this object: NetComConnection passes the pointer returned by
+;               NetComProtocol.OnConfigureTLS to TLS_Context.ApplyConfig. Load it after
+;               TLS_Context and before TLS_SChannelContext (MakeObjects or LoadObjects).
 ;             Version C.2.1
 ;               - Own library (TLS_Connection_Config.asm), no longer compiled into NetCom.
+;               - Read by TLS_SChannelContext.ApplyConfig (before: NetComConnection.ApplyTLSConfig).
 ;             Version C.2.0
 ;               - Initial release.
 ; ==================================================================================================
 
 
 ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (definitions only)
-  @Err <TLS_Connection_Config Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom>
+  @Err <TLS_Connection_Config Error: load TLS_Context before NetCom>
 endif
 
 Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
@@ -278,10 +280,10 @@ MethodEnd
 ; Purpose:    Returns the certificate validator reference.
 ; Arguments:  None.
 ; Return:     xax -> TLS_CertValidator or NULL.
-; Note:       NULL means "no explicit validator": ApplyTLSConfig then leaves the validator of the
+; Note:       NULL means "no explicit validator": ApplyConfig then leaves the validator of the
 ;             TLS_Context untouched, i.e. the default validator set by TLS_SChannelContext.Init
 ;             (TLS_DefaultCertValidator) stays active. The default is intentionally NOT referenced
-;             here, so NetCom does not depend on the TLS_DefaultCertValidator object.
+;             here, so this object does not depend on the TLS_DefaultCertValidator object.
 
 Method TLS_Connection_Config.GetCertValidator
   SetObject xcx

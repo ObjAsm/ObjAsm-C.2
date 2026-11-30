@@ -40,6 +40,7 @@ LoadObjects XWCollection
 LoadObjects DataPool
 LoadObjects StopWatch
 LoadObjects TLS_Context
+LoadObjects TLS_Connection_Config                 ;ApplyConfig
 LoadObjects TLS_CertValidator
 LoadObjects TLS_DefaultCertValidator              ;Default validator template (Init)
 LoadObjects TLS_CertProvider

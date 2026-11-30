@@ -1,9 +1,12 @@
 ; ==================================================================================================
 ; Title:      NetComConnection.inc
 ; Author:     G. Friedrich
-; Version:    C.1.5
+; Version:    C.1.6
 ; Purpose:    ObjAsm support of NetComConnection objects.
-; Notes:      Version C.1.5, November 2026
+; Notes:      Version C.1.6, November 2026
+;               - ApplyTLSConfig removed: Admit and OnConnected pass the TLS_Connection_Config
+;                 returned by OnConfigureTLS to TLS_Context.ApplyConfig.
+;             Version C.1.5, November 2026
 ;               - TLS half-close: after our close_notify, received records are still decrypted
 ;                 and delivered until the peer's close_notify (TLS_Context.bCloseNotifyReceived),
 ;                 data after the peer's close_notify is ignored. A FIN without the peer's
@@ -90,7 +93,7 @@ Method NetComConnection.Admit, uses xsi, dDecision:DWORD
         ; OnConfigureTLS: Let protocol provide TLS configuration before handshake
         OCall [xsi].pProtocol::NetComProtocol.OnConfigureTLS, xsi
         .if xax != NULL
-          OCall xsi.ApplyTLSConfig, xax
+          OCall [xsi].pTLSContext::TLS_Context.ApplyConfig, xax
         .endif
 
         OCall [xsi].pTLSContext::TLS_Context.StartServerHandshake, xsi
@@ -665,7 +668,7 @@ Method NetComConnection.OnConnected, uses xsi, pIOJob:PIOJOB
     ; OnConfigureTLS: Let protocol provide TLS configuration before handshake
     OCall [xsi].pProtocol::NetComProtocol.OnConfigureTLS, xsi
     .if xax != NULL
-      OCall xsi.ApplyTLSConfig, xax
+      OCall [xsi].pTLSContext::TLS_Context.ApplyConfig, xax
     .endif
 
     ; (1) TLS-Handshake initiieren (Context + Client Hello)
@@ -1910,66 +1913,6 @@ Method NetComConnection.QueueSendTLS, uses xbx xdi xsi, pData:POINTER, dSize:DWO
 @@Done:
   mov eax, dSize
   sub eax, edi
-MethodEnd
-
-; --------------------------------------------------------------------------------------------------
-; Method:     NetComConnection.ApplyTLSConfig
-; Purpose:    Applies a TLS_Connection_Config to this connection's pTLSContext.
-;             Called synchronously from OnConnected (client) or Admit (server) before the
-;             TLS handshake starts. Transfers all non-NULL config values to the TLS_Context.
-; Arguments:  Arg1: -> TLS_Connection_Config object.
-; Return:     Nothing.
-
-Method NetComConnection.ApplyTLSConfig, uses xbx xsi, pConfig:POINTER
-  local pAlgs:POINTER, dCount:DWORD
-
-  SetObject xsi
-  mov xbx, pConfig
-  .if xbx == NULL
-    ExitMethod
-  .endif
-
-  ; TargetName (SNI)
-  OCall xbx::TLS_Connection_Config.GetTargetName
-  .if xax != NULL
-    OCall [xsi].pTLSContext::TLS_Context.SetTargetName, xax
-  .endif
-
-  ; Allowed Protocols
-  OCall xbx::TLS_Connection_Config.GetAllowedProtocols
-  OCall [xsi].pTLSContext::TLS_Context.SetAllowedProtocols, eax
-
-  ; CertValidator
-  OCall xbx::TLS_Connection_Config.GetCertValidator
-  .if xax != NULL
-    OCall [xsi].pTLSContext::TLS_Context.SetCertValidator, xax
-  .endif
-
-  ; ServerCertProvider
-  OCall xbx::TLS_Connection_Config.GetServerCertProvider
-  .if xax != NULL
-    OCall [xsi].pTLSContext::TLS_Context.SetServerCertProvider, xax
-  .endif
-
-  ; ClientCertProvider
-  OCall xbx::TLS_Connection_Config.GetClientCertProvider
-  .if xax != NULL
-    OCall [xsi].pTLSContext::TLS_Context.SetClientCertProvider, xax
-  .endif
-
-  ; Cipher Suites
-  OCall xbx::TLS_Connection_Config.GetCipherSuites, addr pAlgs, addr dCount
-  .if pAlgs != NULL
-    OCall [xsi].pTLSContext::TLS_Context.SetAllowedCipherSuites, pAlgs, dCount
-  .endif
-
-  ; VerifyServerName flag
-  OCall xbx::TLS_Connection_Config.GetVerifyServerName
-  OCall [xsi].pTLSContext::TLS_Context.SetVerifyServerName, eax
-
-  ; Mutual authentication flag (server side: request + require a client certificate)
-  OCall xbx::TLS_Connection_Config.GetMutualAuth
-  OCall [xsi].pTLSContext::TLS_Context.SetMutualAuth, eax
 MethodEnd
 
 endif

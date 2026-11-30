@@ -426,7 +426,7 @@ The host name is set via `TLS_Connection_Config.SetTargetName`. The method accep
 the current `TARGET_STR_TYPE` (ANSI or WIDE) and always stores it internally as ANSI (SChannel
 requirement). In the WIDE build it is converted automatically via `StrW2NewStrA`.
 
-`ApplyTLSConfig` transfers the host name to the TLS_Context via `TLS_Context.SetTargetName`,
+`TLS_Context.ApplyConfig` transfers the host name to the TLS_Context via `SetTargetName`,
 which creates its own copy (`StrNewA`). The host name is passed to `InitializeSecurityContext`
 as `pszTargetName` and has these effects:
 
@@ -472,9 +472,9 @@ MethodEnd
 * `TLS_SChannelContext.Init` sets `pCertValidator` to `$ObjTmpl(TLS_DefaultCertValidator)`.
   `New` alone (without `Init`) leaves `pCertValidator = NULL`.
 * `TLS_Connection_Config.GetCertValidator` returns the validator set in the config or NULL.
-  The config deliberately does not reference the default validator, so that NetCom does not
+  The config deliberately does not reference the default validator, so that it does not
   depend on `TLS_DefaultCertValidator`.
-* `ApplyTLSConfig` transfers only a validator `!= NULL`. `SetCertValidator, NULL` therefore
+* `ApplyConfig` transfers only a validator `!= NULL`. `SetCertValidator, NULL` therefore
   means "keep the default of the context" – the validation can *not* be switched off this
   way.
 
@@ -552,16 +552,19 @@ after the check.
 
 == Framework Dependencies and Load Order
 
-NetCom calls `TLS_Context` and `TLS_Connection_Config` only through instance pointers (virtual
-methods and data members). `NetCom.inc` therefore includes only their definitions
-(`VirtualObjects`, no code and no templates) unless the application loaded them before;
-`TLS_CertValidator` is not included by NetCom at all. An application without TLS thus contains
-no code of the TLS classes, and neither does `NetCom.lib`.
+NetCom calls `TLS_Context` only through instance pointers (virtual methods and data members).
+`NetCom.inc` therefore includes only its definition (`VirtualObjects`, no code and no template)
+unless the application loaded `TLS_Context` before. NetCom does not know `TLS_Connection_Config`
+and `TLS_CertValidator` at all: it passes the pointer returned by `OnConfigureTLS` on to
+`TLS_Context.ApplyConfig`. An application without TLS thus contains no code of the TLS classes,
+and neither does `NetCom.lib`.
 
-An application with TLS loads the three TLS base objects **before** `NetCom`:
+An application with TLS loads `TLS_Context` **before** `NetCom`. The other TLS objects may come
+before or after `NetCom`, each after its ancestors. The sample programs load the three base
+objects together before `NetCom`:
 
-* `TLS_Context` → abstract TLS base class
-* `TLS_Connection_Config` → immutable TLS configuration container
+* `TLS_Context` → abstract TLS base class (before `NetCom`)
+* `TLS_Connection_Config` → immutable TLS configuration container (after `TLS_Context`)
 * `TLS_CertValidator` → abstract validator base class
 
 Then `NetCom` and the other TLS objects:
@@ -570,11 +573,12 @@ Then `NetCom` and the other TLS objects:
 * `TLS_CertProvider` → common base class of the cert providers (search criteria + store lookup)
 * `TLS_ClientCertProvider` → client certificate provider base class (inherits from TLS_CertProvider)
 * `TLS_ServerCertProvider` → server certificate provider base class (inherits from TLS_CertProvider)
-* `TLS_SChannelContext` → SChannel/SSPI implementation
+* `TLS_SChannelContext` → SChannel/SSPI implementation (after `TLS_Connection_Config` and `NetCom`)
 
 This applies to `MakeObjects` (source) as well as to `LoadObjects` (precompiled libraries). If
-`TLS_Context` or `TLS_Connection_Config` is loaded after `NetCom`, the assembler stops with
-`TLS_Context Error: load TLS_Context, TLS_Connection_Config and TLS_CertValidator before NetCom`.
+`TLS_Context` is loaded after `NetCom`, the assembler stops with
+`TLS_Context Error: load TLS_Context before NetCom` (or with `TLS_Connection_Config Error: ...`
+if the configuration comes first).
 
 IMPORTANT: `TLS_CertProvider` must be loaded **before** `TLS_ClientCertProvider` and
 `TLS_ServerCertProvider`, because both inherit from it. Otherwise:
@@ -658,7 +662,7 @@ badly timed TLS configuration.
 | TRUE/FALSE – request and require a client certificate (server)
 |===
 
-NOTE: `ApplyTLSConfig` always transfers `dAllowedProtocols`, `bVerifyServerName` and
+NOTE: `TLS_Context.ApplyConfig` always transfers `dAllowedProtocols`, `bVerifyServerName` and
 `bMutualAuth` (default values too), the target name, validator, providers and cipher suites
 only when they are set in the config.
 
@@ -675,7 +679,7 @@ before the TLS handshake starts:
 Return value:
 
 * `xax != NULL` → pointer to a `TLS_Connection_Config`, which is transferred to the
-  `TLS_Context` of the connection via `ApplyTLSConfig`
+  `TLS_Context` of the connection via `TLS_Context.ApplyConfig`
 * `xax == NULL` → no explicit config, the TLS_Context keeps its current defaults
 
 The default implementation in `NetComProtocol` returns `NULL` (backward compatibility).
@@ -690,7 +694,7 @@ ConnectTo
         ... TCP connect ...
   └──→ IOCP completion → OnConnected
         ├──→ Protocol.OnConfigureTLS(pConnection)  → get the config
-        ├──→ ApplyTLSConfig(pConfig)               → transfer to the TLS_Context
+        ├──→ TLS_Context.ApplyConfig(pConfig)      → transfer to the TLS_Context
         ├──→ StartClientHandshake
         ├──→ QueueReceive
         └──→ Protocol.OnConnected
@@ -706,7 +710,7 @@ AcceptEx completion → OnAccepted
         └──→ Connection.Admit(TRUE)
               ├──→ IOCP bind
               ├──→ Protocol.OnConfigureTLS(pConnection)  → get the config
-              ├──→ ApplyTLSConfig(pConfig)               → transfer to the TLS_Context
+              ├──→ TLS_Context.ApplyConfig(pConfig)      → transfer to the TLS_Context
               ├──→ StartServerHandshake (no InitCredentials – deferred!)
               └──→ QueueReceive
                     ... ClientHello received ...
@@ -724,7 +728,7 @@ AcceptEx completion → OnAccepted
   config lifetime. It is freed in `TLS_SChannelContext.Done` via `StrDispose`.
 * The config must outlive *all* connections that used it. Only the target name is copied; the
   cipher suite array, the validator and the providers are only referenced by the TLS_Context
-  and still used after `ApplyTLSConfig`: server credentials are created only when the
+  and still used after `ApplyConfig`: server credentials are created only when the
   ClientHello arrives, client credentials are recreated on `SEC_I_INCOMPLETE_CREDENTIALS`.
   Therefore destroy the config only in `Protocol.Done`.
 

@@ -196,7 +196,7 @@ ConnectTo  (noch im aufrufenden Thread)
 Protocol.OnConfigureTLS(pConnection)            ← Config liefern (Return: xax → Config)
   |
   v
-[Framework: ApplyTLSConfig + StartClientHandshake]
+[Framework: TLS_Context.ApplyConfig + StartClientHandshake]
   |
   +-- [Client Hello senden + WSARecv posten]
   |
@@ -384,7 +384,7 @@ Protocol.OnAccepted(pConnection)                ← Annehmen/ablehnen, UI inform
   +-- Connection.Admit(TRUE)                    ← vom Protocol aufgerufen
         |
         +-- Protocol.OnConfigureTLS(pConnection)   ← Config liefern
-        +-- [Framework: ApplyTLSConfig + StartServerHandshake]
+        +-- [Framework: TLS_Context.ApplyConfig + StartServerHandshake]
         +-- [WSARecv posten, warten auf ClientHello]
   |
   +-- [async: TLS-Handshake (ProcessHandshakeData); Credentials + SNI-Auswertung erst,
@@ -660,7 +660,7 @@ ConnectTo(Protocol, Addr)
   |                          <- IOCP Completion --------------------
   |                          |
   |                          +- OnConfigureTLS -> Config
-  |                          +- ApplyTLSConfig
+  |                          +- TLS_Context.ApplyConfig
   |                          +- StartClientHandshake ----------------> [Client Hello]
   |                          +- QueueReceive
   |                          +- Protocol.OnConnected
@@ -717,7 +717,7 @@ StartListening(5, Protocol)
   |                          +- Protocol.OnAccepted
   |                          |   +- Connection.Admit(TRUE)
   |                          |       +- OnConfigureTLS -> Config
-  |                          |       +- ApplyTLSConfig
+  |                          |       +- TLS_Context.ApplyConfig
   |                          |       +- StartServerHandshake
   |                          |       +- QueueReceive
   |                          +- [neuer Acceptor]

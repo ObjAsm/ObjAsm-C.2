@@ -1,13 +1,16 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.4
+; Version:    C.2.5
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
-; Notes:      Requires TLS_Context.inc to be loaded before this file.
+; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.5
+;               - ApplyConfig: transfers a TLS_Connection_Config to the context (moved here from
+;                 NetComConnection.ApplyTLSConfig).
 ;             Version C.2.4
 ;               - TranslateError strings and comments translated to English.
 ;             Version C.2.3
@@ -344,6 +347,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   RedefineMethod  StartServerHandshake, POINTER
   RedefineMethod  Shutdown,           POINTER
   RedefineMethod  GetState
+  RedefineMethod  ApplyConfig,        POINTER         ; pTLS_Connection_Config
 
   VirtualMethod   InitCredentials,    DWORD, POINTER, DWORD  ; dUsage, pSNIHostname, dSNILen
   VirtualMethod   AllocateBuffers
@@ -592,6 +596,70 @@ MethodEnd
 Method TLS_SChannelContext.GetState, uses xsi
   SetObject xsi
   mov eax, [xsi].dState
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.ApplyConfig
+; Purpose:    Transfers the settings of a TLS_Connection_Config to this context.
+;             Called by NetComConnection (OnConnected on the client side, Admit on the server
+;             side) before the handshake starts. Target name, validator, certificate providers
+;             and cipher suites are transferred only if they are set (non-NULL); the allowed
+;             protocols, the server name check and mutual authentication always.
+; Arguments:  Arg1: -> TLS_Connection_Config or NULL (keep the current settings).
+; Return:     Nothing.
+; Note:       The config must outlive the context: the cipher suite array is referenced, not
+;             copied, and the credentials may be acquired later.
+
+Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
+  local pAlgs:POINTER, dCount:DWORD
+
+  SetObject xsi
+  mov xbx, pConfig
+  .if xbx == NULL
+    ExitMethod
+  .endif
+
+  ; TargetName (SNI)
+  OCall xbx::TLS_Connection_Config.GetTargetName
+  .if xax != NULL
+    OCall xsi.SetTargetName, xax
+  .endif
+
+  ; Allowed Protocols
+  OCall xbx::TLS_Connection_Config.GetAllowedProtocols
+  OCall xsi.SetAllowedProtocols, eax
+
+  ; CertValidator
+  OCall xbx::TLS_Connection_Config.GetCertValidator
+  .if xax != NULL
+    OCall xsi.SetCertValidator, xax
+  .endif
+
+  ; ServerCertProvider
+  OCall xbx::TLS_Connection_Config.GetServerCertProvider
+  .if xax != NULL
+    OCall xsi.SetServerCertProvider, xax
+  .endif
+
+  ; ClientCertProvider
+  OCall xbx::TLS_Connection_Config.GetClientCertProvider
+  .if xax != NULL
+    OCall xsi.SetClientCertProvider, xax
+  .endif
+
+  ; Cipher Suites
+  OCall xbx::TLS_Connection_Config.GetCipherSuites, addr pAlgs, addr dCount
+  .if pAlgs != NULL
+    OCall xsi.SetAllowedCipherSuites, pAlgs, dCount
+  .endif
+
+  ; VerifyServerName flag
+  OCall xbx::TLS_Connection_Config.GetVerifyServerName
+  OCall xsi.SetVerifyServerName, eax
+
+  ; Mutual authentication flag (server side: request + require a client certificate)
+  OCall xbx::TLS_Connection_Config.GetMutualAuth
+  OCall xsi.SetMutualAuth, eax
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

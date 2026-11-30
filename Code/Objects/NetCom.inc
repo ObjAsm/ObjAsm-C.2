@@ -40,10 +40,11 @@
 ;             ServiceNames: look at %WINDIR%\system32\drivers\etc\services
 ;
 ;             Version C.1.2, November 2026
-;               - TLS_Context and TLS_Connection_Config are included as definitions only
-;                 (VirtualObjects: no code, no templates) unless the application loaded them
-;                 before NetCom. NetCom without TLS links no TLS code. TLS_CertValidator is no
-;                 longer included by NetCom.
+;               - TLS_Context is included as definition only (VirtualObjects: no code, no
+;                 templates) unless the application loaded it before NetCom. NetCom without TLS
+;                 links no TLS code. TLS_Connection_Config and TLS_CertValidator are no longer
+;                 included by NetCom; the config is applied by TLS_Context.ApplyConfig
+;                 (NetComConnection.ApplyTLSConfig removed).
 ;             Version C.1.1, November 2026
 ;               - NetComSupervisor: dHandshakeTimeout (TLS initial handshake deadline).
 ;               - NetComProtocol: dMaxRcvBuffered (receive limit per connection).
@@ -494,7 +495,6 @@ Object NetComConnection, NetComConnectionID, Primer
   ; TLS internal helpers (not intended for external use)
   StaticMethod    OnReceivedTLS,      PIOJOB            ; TLS state-machine for received data
   StaticMethod    QueueSendTLS,       POINTER, DWORD    ; TLS encrypt and send
-  StaticMethod    ApplyTLSConfig,     POINTER           ; Apply TLS_Connection_Config to pTLSContext
   StaticMethod    QueueSendRaw,       POINTER, DWORD    ; Unencrypted send (non-TLS data, TLS tokens)
   StaticMethod    FlushPendingTLS                       ; Encrypt+send data queued during handshake
   StaticMethod    DeliverPlaintext,   POINTER, DWORD    ; Hand decrypted data to the protocol
@@ -934,24 +934,14 @@ endm
 
 ; ==================================================================================================
 
-; NetCom uses TLS_Context and TLS_Connection_Config only through instance pointers (virtual
-; methods and data members). An application that uses TLS loads both objects (and the other TLS
-; objects) before NetCom. Otherwise only their definitions are included here: no TLS code and no
-; templates end up in the application or in NetCom.lib.
-??NetComMakeTempl = MAKETEMPL                           ; VirtualObjects sets MAKETEMPL = TRUE
-??NetComTlsVirtual = FALSE
+; NetCom uses TLS_Context only through instance pointers (virtual methods and data members). An
+; application that uses TLS loads TLS_Context before NetCom. Otherwise only its definition is
+; included here: no TLS code and no template ends up in the application or in NetCom.lib.
 ??NetComTlsObj CatStr ??ObjPfx, <TLS_Context>
 %ifndef ??NetComTlsObj
+  ??NetComMakeTempl = MAKETEMPL                         ; VirtualObjects sets MAKETEMPL = TRUE
   VirtualObjects TLS_Context
-  ??NetComTlsVirtual = TRUE
-endif
-??NetComTlsObj CatStr ??ObjPfx, <TLS_Connection_Config>
-%ifndef ??NetComTlsObj
-  VirtualObjects TLS_Connection_Config
-  ??NetComTlsVirtual = TRUE
-endif
-MAKETEMPL = ??NetComMakeTempl
-if ??NetComTlsVirtual
+  MAKETEMPL = ??NetComMakeTempl
   ??NetComTlsDefsOnly = TRUE                            ; A later TLS_Context load reports an error
 endif
 
