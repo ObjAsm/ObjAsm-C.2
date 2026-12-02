@@ -33,6 +33,8 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 | O37 | Handle model: connections only by their ID | Open | <<o37>>
 | –   | Thread-safe UI notifications | Idea | <<ui>>
 | O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
+| O42 | Application data during a TLS 1.2 renegotiation is lost | Planned | <<o42>>
+| O43 | An optional client certificate request aborts the handshake | Planned | <<o43>>
 | O4  | Handshake stalls with a full reassembly buffer | Open | <<o4>>
 | O6  | Cipher suite array is not copied | Open | <<o6>>
 | O8  | No revocation check | Idea | <<o8>>
@@ -129,6 +131,35 @@ TLS 1.3 in SChannel, so it cannot be checked there.
 Intended: test on Windows 11 / Server 2022; switch to `SCH_CREDENTIALS`
 (`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). The cipher restriction
 then goes through `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
+
+[[o42]]
+=== O42 – Application data during a TLS 1.2 renegotiation is lost (Planned, high)
+
+When the server requests a renegotiation and then still sends application data before its
+ServerHello, `OnReceivedTLS` passes these records to `InitializeSecurityContext` as well in the
+state `TLS_STATE_HANDSHAKE`. SChannel discards them without an error (`SEC_I_CONTINUE_NEEDED`
+without output); the application never gets the data. TLS 1.2 allows application data until the
+peer's ChangeCipherSpec. Measured with the TLS Test client against `openssl s_server` (Windows
+10); the server side (`AcceptSecurityContext`) is probably affected the same way. The
+renegotiation itself works (`s_server` commands `r` and `R` with a client certificate).
+
+Intended: in the state `TLS_STATE_HANDSHAKE`, dispatch every complete record by its content type
+(byte 0 of the record header, readable also for encrypted records): application data (23) to
+`Decrypt` and `DeliverPlaintext`, ChangeCipherSpec, alert and handshake (20–22) to ISC/ASC. Check
+first that `DecryptMessage` decrypts during the renegotiation. Do it together with O41.
+
+[[o43]]
+=== O43 – An optional client certificate request aborts the handshake (Planned, medium)
+
+When a server requests a client certificate (`SEC_I_INCOMPLETE_CREDENTIALS`) and no
+`TLS_ClientCertProvider` is set, the client aborts with `TLS_CLIENT_CERT_REQUIRED`, also when the
+server requests the certificate only optionally (`openssl s_server -verify`, IIS "accept client
+certificates", nginx `ssl_verify_client optional`). This applies to the first handshake and to a
+renegotiation.
+
+Intended: without a provider (or when it returns no certificate) call `InitializeSecurityContext`
+again with the same credentials. SChannel then sends an empty certificate list and the server
+decides.
 
 [[o4]]
 === O4 – Handshake stalls with a full reassembly buffer (Open, low)
@@ -242,7 +273,9 @@ For classifying the proposals:
   `TLS_SChannelContext` after `TLS_Connection_Config` and `NetCom` (`TLS-Architecture.adoc`,
   section "Framework Dependencies and Load Order").
 . Test with the programs in `Projects/X/NetCom` (Core Test, Stress Test, TLS Test, Small Reverse
-  Proxy Server); TLS changes also against `openssl s_server` / `s_client`.
+  Proxy Server); TLS changes also against `openssl s_server` / `s_client` (on Windows drive
+  `openssl` through a console: with a redirected stdin it reads the socket only after the next
+  input line).
 . Change the documentation in DE and EN at the same time: the affected architecture, schema and
   API documents, `CHANGELOG.adoc` (entry under "Unreleased"), this roadmap (remove the item or
   change its status) and the status section of the affected proposal.

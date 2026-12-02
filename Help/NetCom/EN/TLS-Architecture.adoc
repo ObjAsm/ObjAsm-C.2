@@ -285,6 +285,10 @@ ISC still needs a call (with empty input) to generate the ClientHello.
 NOTE: TLS 1.3 has no renegotiation, but SChannel reports post-handshake messages through the
 same status. The path is therefore relevant for TLS 1.2 and 1.3.
 
+WARNING: Application data that arrives during a TLS 1.2 renegotiation before the peer's
+ChangeCipherSpec goes to ISC/ASC as well in the state `TLS_STATE_HANDSHAKE`; SChannel discards
+it (O42, `Roadmap.adoc`).
+
 == Shutdown Path
 
 The TLS shutdown (`close_notify`) is handled separately from the handshake.

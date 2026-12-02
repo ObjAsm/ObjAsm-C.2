@@ -33,6 +33,8 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | O37 | Handle-Modell: Verbindungen nur über die ID | Offen | <<o37>>
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
+| O42 | Nutzdaten während einer TLS-1.2-Renegotiation gehen verloren | Geplant | <<o42>>
+| O43 | Optionale Client-Zertifikat-Anforderung bricht den Handshake ab | Geplant | <<o43>>
 | O4  | Handshake hängt bei vollem Reassembly-Buffer | Offen | <<o4>>
 | O6  | Cipher-Suite-Array wird nicht kopiert | Offen | <<o6>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
@@ -131,6 +133,35 @@ Windows 10 hat kein TLS 1.3 in SChannel, dort ist es nicht prüfbar.
 Vorgesehen: Test unter Windows 11 / Server 2022; Umstellung auf `SCH_CREDENTIALS`
 (`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). Die Cipher-Einschränkung
 geht dann über `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
+
+[[o42]]
+=== O42 – Nutzdaten während einer TLS-1.2-Renegotiation gehen verloren (Geplant, hoch)
+
+Fordert der Server eine Renegotiation an und schickt danach noch Nutzdaten, bevor sein
+ServerHello kommt, gibt `OnReceivedTLS` im Zustand `TLS_STATE_HANDSHAKE` auch diese Records an
+`InitializeSecurityContext`. SChannel verwirft sie ohne Fehler (`SEC_I_CONTINUE_NEEDED` ohne
+Ausgabe); die Anwendung erhält die Daten nie. TLS 1.2 erlaubt Nutzdaten bis zum ChangeCipherSpec
+der Gegenstelle. Gemessen mit dem TLS-Test-Client gegen `openssl s_server` (Windows 10); die
+Server-Seite (`AcceptSecurityContext`) ist vermutlich genauso betroffen. Die Renegotiation selbst
+funktioniert (`s_server`-Befehle `r` und `R` mit Client-Zertifikat).
+
+Vorgesehen: im Zustand `TLS_STATE_HANDSHAKE` jeden vollständigen Record nach seinem Content-Type
+verteilen (Byte 0 des Record-Headers, auch bei verschlüsselten Records lesbar): Nutzdaten (23) an
+`Decrypt` und `DeliverPlaintext`, ChangeCipherSpec, Alert und Handshake (20–22) an ISC/ASC. Vorher
+prüfen, ob `DecryptMessage` während der Renegotiation entschlüsselt. Zusammen mit O41 umsetzen.
+
+[[o43]]
+=== O43 – Optionale Client-Zertifikat-Anforderung bricht den Handshake ab (Geplant, mittel)
+
+Fordert ein Server ein Client-Zertifikat an (`SEC_I_INCOMPLETE_CREDENTIALS`) und ist kein
+`TLS_ClientCertProvider` gesetzt, bricht der Client mit `TLS_CLIENT_CERT_REQUIRED` ab, auch wenn
+der Server das Zertifikat nur optional anfordert (`openssl s_server -verify`, IIS
+„Clientzertifikate annehmen“, nginx `ssl_verify_client optional`). Das gilt für den ersten
+Handshake und für eine Renegotiation.
+
+Vorgesehen: ohne Provider (oder wenn er kein Zertifikat liefert) `InitializeSecurityContext` mit
+denselben Credentials erneut aufrufen. SChannel sendet dann eine leere Zertifikatsliste, und der
+Server entscheidet.
 
 [[o4]]
 === O4 – Handshake hängt bei vollem Reassembly-Buffer (Offen, niedrig)
@@ -246,7 +277,9 @@ Zur Einordnung der Proposals:
   Vorfahren, `TLS_SChannelContext` nach `TLS_Connection_Config` und `NetCom`
   (`TLS-Architecture.adoc`, Abschnitt „Framework-Abhängigkeiten und Ladereihenfolge“).
 . Testen mit den Programmen in `Projects/X/NetCom` (Core Test, Stress Test, TLS Test, Small
-  Reverse Proxy Server); TLS-Änderungen zusätzlich gegen `openssl s_server` / `s_client`.
+  Reverse Proxy Server); TLS-Änderungen zusätzlich gegen `openssl s_server` / `s_client`
+  (unter Windows in einer Konsole bedienen: mit umgeleitetem stdin liest `openssl` den Socket erst
+  nach der nächsten Eingabezeile).
 . Doku in DE und EN gleichzeitig ändern: betroffene Architektur-, Schema- und API-Dokumente,
   `CHANGELOG.adoc` (Eintrag unter „Unveröffentlicht“), diese Roadmap (Punkt entfernen oder Status
   ändern) und den Status-Abschnitt des betroffenen Proposals.

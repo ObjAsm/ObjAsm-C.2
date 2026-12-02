@@ -283,6 +283,10 @@ ClientHello zu generieren.
 NOTE: TLS 1.3 kennt keine Renegotiation, SChannel meldet Post-Handshake-Nachrichten aber über
 denselben Status. Der Pfad ist daher für TLS 1.2 und 1.3 relevant.
 
+WARNING: Nutzdaten, die während einer TLS-1.2-Renegotiation vor dem ChangeCipherSpec der
+Gegenstelle ankommen, gehen im Zustand `TLS_STATE_HANDSHAKE` ebenfalls an ISC/ASC; SChannel
+verwirft sie (O42, `Roadmap.adoc`).
+
 == Shutdown-Pfad
 
 Der TLS-Shutdown (`close_notify`) wird getrennt vom Handshake behandelt.

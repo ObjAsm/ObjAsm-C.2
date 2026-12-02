@@ -1,6 +1,6 @@
 = TLS Renegotiation Handling (SEC_I_RENEGOTIATE) — Design Proposal
 :author: ObjAsm
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 :toc:
 
 == Status
@@ -19,6 +19,10 @@ the code of July 2026. `OnReceivedTLS` has been reworked since: in the `TLS_STAT
 branch the decrypt loop calls `ProcessHandshakeData` at once, also with 0 bytes of input (TLS
 1.2: generates our ClientHello). The optional rejection of renegotiation (`bAllowRenegotiation`,
 `TLS_RENEGOTIATION_REJECTED`) is not implemented, see `../Roadmap.adoc`.
+
+NOTE: As of 2026-12-02 the server-initiated renegotiation (`openssl s_server`, commands `r` and
+`R` with a client certificate) is tested again on the client side and works. Application data
+that arrives during the renegotiation is lost (O42, `../Roadmap.adoc`).
 
 == Background
 
