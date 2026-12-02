@@ -34,6 +34,7 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O42 | Nutzdaten während einer TLS-1.2-Renegotiation gehen verloren | Geplant | <<o42>>
+| O45 | Kein Alert bei abgelehnter Zertifikatsprüfung | Idee | <<o45>>
 | O4  | Handshake hängt bei vollem Reassembly-Buffer | Offen | <<o4>>
 | O6  | Cipher-Suite-Array wird nicht kopiert | Offen | <<o6>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
@@ -148,6 +149,21 @@ Vorgesehen: im Zustand `TLS_STATE_HANDSHAKE` jeden vollständigen Record nach se
 verteilen (Byte 0 des Record-Headers, auch bei verschlüsselten Records lesbar): Nutzdaten (23) an
 `Decrypt` und `DeliverPlaintext`, ChangeCipherSpec, Alert und Handshake (20–22) an ISC/ASC. Vorher
 prüfen, ob `DecryptMessage` während der Renegotiation entschlüsselt. Zusammen mit O41 umsetzen.
+
+[[o45]]
+=== O45 – Kein Alert bei abgelehnter Zertifikatsprüfung (Idee, niedrig)
+
+Lehnt `ValidatePeer` das Zertifikat der Gegenstelle ab, beendet der Kontext die Verbindung nur mit
+einem TCP-FIN (`Disconnect(SD_BOTH)` im Zustand ERROR). SChannel hat den Handshake zu diesem
+Zeitpunkt schon abgeschlossen (`SEC_E_OK`); die Gegenstelle meldet deshalb einen erfolgreichen
+Handshake und danach eine abgebrochene Verbindung. Ein Client ohne Zertifikat sieht bei unserem
+Server mit Mutual Auth `OnHandshakeComplete` und eine Trennung; unser Server sieht bei einem
+Client, der den Servernamen ablehnt, `TLS_TRUNCATED`.
+
+Vorgesehen: vor dem Trennen einen fatalen Alert senden (`ApplyControlToken` mit einem
+`SCHANNEL_ALERT`-Token, danach ISC/ASC für den Alert-Record), passend zum Grund, z.B.
+`handshake_failure` (40) ohne Client-Zertifikat, `bad_certificate` (42), `certificate_expired`
+(45), `unknown_ca` (48). Zu prüfen: ob SChannel nach `SEC_E_OK` noch einen Alert erzeugt.
 
 [[o4]]
 === O4 – Handshake hängt bei vollem Reassembly-Buffer (Offen, niedrig)
