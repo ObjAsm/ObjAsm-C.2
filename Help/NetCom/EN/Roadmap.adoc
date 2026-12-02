@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 
 == Purpose
 
@@ -35,7 +35,6 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 | O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
 | O4  | Handshake stalls with a full reassembly buffer | Open | <<o4>>
 | O6  | Cipher suite array is not copied | Open | <<o6>>
-| O7  | Answering close_notify without `ApplyControlToken` | Verify | <<o7>>
 | O8  | No revocation check | Idea | <<o8>>
 | O18 | Shared `TLS_Connection_Config` without synchronisation | Open | <<o18>>
 | O20 | Certificate selection in the store | Open | <<o20>>
@@ -150,15 +149,6 @@ outlive all connections. `TLS_Connection_Config.SetCipherSuites` silently drops 
 
 Intended: copy the array into the context and report the allocation error.
 
-[[o7]]
-=== O7 – Answering close_notify without `ApplyControlToken` (Verify)
-
-The context answers a close_notify of the peer with ISC/ASC without calling
-`ApplyControlToken(SCHANNEL_SHUTDOWN)` first (the state is already SHUTDOWN).
-
-Intended: check with a capture that our close_notify is really sent; if not, always apply the
-control token before generating the shutdown token.
-
 [[o8]]
 === O8 – No revocation check (Idea)
 
@@ -241,6 +231,7 @@ For classifying the proposals:
 * `TLS_DefaultClientCertProvider` (variant A): `Proposals/ClientCertProvider-Proposal.adoc`.
 * Server-side SNI: `TLS-Architecture.adoc`, section "Server-side SNI (Multi-vhost)".
 * NetCom without TLS code and `TLS_Context.ApplyConfig` (O38, O39): `CHANGELOG.adoc`.
+* Answering the peer's close_notify with `ApplyControlToken` (O7): `CHANGELOG.adoc`.
 
 == How to make changes
 

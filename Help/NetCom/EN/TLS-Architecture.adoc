@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-based Receive
 :author: ObjAsm
-:revdate: 2026-11-29
+:revdate: 2026-12-02
 
 == Overview
 
@@ -323,7 +323,8 @@ WSARecv completion → OnReceived → OnReceivedTLS
   → State = TLS_STATE_SHUTDOWN (in Decrypt)
   → pPlaintext = NULL (no application plaintext)
   → decrypt loop: GetState == TLS_STATE_SHUTDOWN:
-      → TLS_Context.Shutdown (send our own close_notify as answer)
+      → TLS_Context.Shutdown (ApplyControlToken(SCHANNEL_SHUTDOWN) + ISC/ASC as in the
+                              initiator path: our own close_notify as answer)
       → shutdown(hSocket, SD_SEND)
       → set NCC_SHUTDOWN_SND_LOCAL
       → post COMPLETION_KEY_DISCONNECTED (direction SD_RECEIVE)
@@ -338,6 +339,10 @@ WSARecv completion → OnReceived → OnReceivedTLS
   further data is discarded. `QueueSend` returns 0 after our close_notify.
   Measured (Windows 10, TLS 1.2): SChannel keeps decrypting after
   `ApplyControlToken(SCHANNEL_SHUTDOWN)`.
+* Answering the peer's close_notify needs `ApplyControlToken(SCHANNEL_SHUTDOWN)` as well.
+  Without the control token ISC/ASC generate a renegotiation instead of the close_notify
+  (measured on Windows 10 up to `TLS_SChannelContext` C.2.5: server HelloRequest, client
+  ClientHello).
 * A `SEC_I_RENEGOTIATE` after our close_notify (TLS 1.3 post-handshake message) no longer starts
   a handshake; the state stays SHUTDOWN (not testable on Windows 10).
 * If the peer does not answer at all, the `NetComSupervisor` closes the connection abortively

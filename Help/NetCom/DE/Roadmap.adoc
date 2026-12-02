@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 
 == Zweck
 
@@ -35,7 +35,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O4  | Handshake hängt bei vollem Reassembly-Buffer | Offen | <<o4>>
 | O6  | Cipher-Suite-Array wird nicht kopiert | Offen | <<o6>>
-| O7  | Antwort-close_notify ohne `ApplyControlToken` | Prüfen | <<o7>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
 | O18 | Geteilte `TLS_Connection_Config` ohne Synchronisierung | Offen | <<o18>>
 | O20 | Zertifikatsauswahl im Store | Offen | <<o20>>
@@ -153,15 +152,6 @@ Einschränkung still, wenn `MemAlloc` scheitert (fail open).
 
 Vorgesehen: das Array in den Kontext kopieren und den Speicherfehler melden.
 
-[[o7]]
-=== O7 – Antwort-close_notify ohne `ApplyControlToken` (Prüfen)
-
-Auf ein close_notify des Peers antwortet der Kontext mit ISC/ASC, ohne vorher
-`ApplyControlToken(SCHANNEL_SHUTDOWN)` aufzurufen (der Zustand ist bereits SHUTDOWN).
-
-Vorgesehen: per Mitschnitt prüfen, ob unser close_notify wirklich gesendet wird; falls nicht, den
-Control-Token immer vor dem Erzeugen des Shutdown-Tokens anwenden.
-
 [[o8]]
 === O8 – Keine Sperrprüfung (Idee)
 
@@ -245,6 +235,7 @@ Zur Einordnung der Proposals:
 * `TLS_DefaultClientCertProvider` (Variante A): `Proposals/ClientCertProvider-Proposal.adoc`.
 * Server-seitiges SNI: `TLS-Architecture.adoc`, Abschnitt „Server-seitiges SNI (Multi-vhost)“.
 * NetCom ohne TLS-Code und `TLS_Context.ApplyConfig` (O38, O39): `CHANGELOG.adoc`.
+* Antwort auf das close_notify des Peers mit `ApplyControlToken` (O7): `CHANGELOG.adoc`.
 
 == Vorgehen bei Änderungen
 

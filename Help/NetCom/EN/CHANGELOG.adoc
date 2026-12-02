@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 
 Notable changes to NetCom and the TLS layer, newest first. Every entry is divided into Added,
 Changed, Fixed and Removed. The versions of the individual objects are in the `Version:` lines of
@@ -12,7 +12,12 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 
 == Unreleased
 
-No entries yet.
+=== Fixed
+
+* When the peer closed first with close_notify, `TLS_SChannelContext.Shutdown` did not answer with
+  its own close_notify but with a renegotiation request (server: HelloRequest, client:
+  ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` was skipped in this case.
+  `TLS_SChannelContext.inc` C.2.6 (O7).
 
 == 2026-11-30 – NetCom rework and TLS layer
 

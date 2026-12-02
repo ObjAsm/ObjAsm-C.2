@@ -1,13 +1,17 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.5
+; Version:    C.2.6
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.6
+;               - Shutdown applies SCHANNEL_SHUTDOWN also when it answers the peer's close_notify.
+;                 Without it, the answer was a renegotiation instead of the close_notify
+;                 (AcceptSecurityContext: HelloRequest, InitializeSecurityContext: ClientHello).
 ;             Version C.2.5
 ;               - ApplyConfig: transfers a TLS_Connection_Config to the context (moved here from
 ;                 NetComConnection.ApplyTLSConfig).
@@ -1647,6 +1651,7 @@ MethodEnd
 ;             InitializeSecurityContext (client) or AcceptSecurityContext (server) to generate
 ;             the shutdown token. The token is sent to the peer via QueueSendRaw, and the state
 ;             transitions to TLS_STATE_SHUTDOWN.
+;             Also answers the peer's close_notify (the state is TLS_STATE_SHUTDOWN already).
 ; Arguments:  Arg1: -> NetComConnection.
 ; Return:     eax = OBJ_OK if the close_notify token was queued, otherwise TLS_SHUTDOWN_FAILED
 ;             (dLastError holds a failed SSPI status; the state is TLS_STATE_ERROR then).
@@ -1668,14 +1673,9 @@ Method TLS_SChannelContext.Shutdown, uses xbx xdi xsi, pConnection:POINTER
     jmp @@Exit
   .endif
 
-  ; Guard: If state is already TLS_STATE_SHUTDOWN (set by DecryptMessage on
-  ; SEC_I_CONTEXT_EXPIRED when peer sent close_notify), skip ApplyControlToken.
-  ; The security context already knows it's shutting down — we only need to
-  ; generate our response token via ISC/ASC.
-  .if [xsi].dState == TLS_STATE_SHUTDOWN
-    jmp @@GenerateToken
-  .endif
-
+  ; SCHANNEL_SHUTDOWN is needed in every state, also after the peer's close_notify
+  ; (TLS_STATE_SHUTDOWN, set by Decrypt on SEC_I_CONTEXT_EXPIRED): without it ISC/ASC start a
+  ; renegotiation (server: HelloRequest) instead of generating the close_notify.
   ; Set the shutdown token type
   mov ShutdownToken, SCHANNEL_SHUTDOWN
 
@@ -1702,8 +1702,6 @@ Method TLS_SChannelContext.Shutdown, uses xbx xdi xsi, pConnection:POINTER
     mov eax, TLS_SHUTDOWN_FAILED
     jmp @@Exit
   .endif
-
-@@GenerateToken:
 
   ; Now generate the shutdown token to send to the peer
   ; Re-use OutBuffer for the output

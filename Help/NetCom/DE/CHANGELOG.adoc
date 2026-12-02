@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 
 Nennenswerte Änderungen an NetCom und der TLS-Schicht, neueste oben. Jeder Eintrag gliedert sich
 in Hinzugefügt, Geändert, Behoben und Entfernt. Die Versionen der einzelnen Objekte stehen in den
@@ -12,7 +12,12 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 
 == Unveröffentlicht
 
-Noch keine Einträge.
+=== Behoben
+
+* Schloss die Gegenstelle zuerst mit close_notify, antwortete `TLS_SChannelContext.Shutdown`
+  nicht mit dem eigenen close_notify, sondern mit einer Renegotiation-Aufforderung (Server:
+  HelloRequest, Client: ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` wurde in diesem Fall
+  übersprungen. `TLS_SChannelContext.inc` C.2.6 (O7).
 
 == 2026-11-30 – NetCom-Überarbeitung und TLS-Schicht
 
