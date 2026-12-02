@@ -12,6 +12,17 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 
 == Unveröffentlicht
 
+=== Geändert
+
+* Fordert ein Server ein Client-Zertifikat an und hat der Client keins (kein
+  `TLS_ClientCertProvider`, oder er liefert keins), setzt der Client den Handshake ohne Zertifikat
+  fort, und der Server entscheidet. Bisher brach der Client mit `TLS_CLIENT_CERT_REQUIRED` bzw.
+  `TLS_CLIENT_CERT_NOT_PROVIDED` ab, auch wenn der Server das Zertifikat nur optional anforderte
+  (`openssl s_server -verify`, IIS „Clientzertifikate annehmen“, in nginx
+  `ssl_verify_client optional`). Verlangt der Server ein Zertifikat, endet der Handshake mit
+  seinem Alert (gegen OpenSSL: `SEC_E_ILLEGAL_MESSAGE`), oder der Server trennt nach dem Handshake
+  (SChannel-Server wie der TLS-Test-Server). `TLS_SChannelContext.inc` C.2.7 (O43).
+
 === Behoben
 
 * Schloss die Gegenstelle zuerst mit close_notify, antwortete `TLS_SChannelContext.Shutdown`

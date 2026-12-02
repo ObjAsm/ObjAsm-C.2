@@ -12,6 +12,17 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 
 == Unreleased
 
+=== Changed
+
+* When a server requests a client certificate and the client has none (no
+  `TLS_ClientCertProvider`, or it returns none), the client goes on with the handshake without a
+  certificate and the server decides. Before, the client aborted with `TLS_CLIENT_CERT_REQUIRED`
+  resp. `TLS_CLIENT_CERT_NOT_PROVIDED`, also when the server requested the certificate only
+  optionally (`openssl s_server -verify`, IIS "accept client certificates", in nginx
+  `ssl_verify_client optional`). When the server requires a certificate, the handshake ends with
+  its alert (against OpenSSL: `SEC_E_ILLEGAL_MESSAGE`), or the server disconnects after the
+  handshake (SChannel servers such as the TLS Test server). `TLS_SChannelContext.inc` C.2.7 (O43).
+
 === Fixed
 
 * When the peer closed first with close_notify, `TLS_SChannelContext.Shutdown` did not answer with

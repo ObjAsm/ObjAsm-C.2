@@ -1,6 +1,6 @@
 = TLS_DefaultClientCertProvider — Design Proposal
 :author: ObjAsm
-:revdate: 2026-11-30
+:revdate: 2026-12-02
 :toc:
 
 == Status
@@ -14,6 +14,10 @@ Existing infrastructure:
 * `SEC_I_INCOMPLETE_CREDENTIALS` handling in `ProcessHandshakeData` (client path)
 * Inline `AcquireCredentialsHandle` with the client certificate in the continuation path
 
+NOTE: As of 2026-12-02 (`TLS_SChannelContext` C.2.7, O43): without a provider or without a
+certificate the client goes on with the handshake without a certificate instead of aborting with
+`TLS_CLIENT_CERT_REQUIRED` resp. `TLS_CLIENT_CERT_NOT_PROVIDED`.
+
 IMPORTANT: Since the CertProvider refactoring, `TLS_ClientCertProvider` and
 `TLS_ServerCertProvider` inherit from the common base class `TLS_CertProvider`. It provides the
 search configuration (`SetSearchCriteria`, `SetStoreName`, `SetStoreScope`) and the store lookup
@@ -23,8 +27,8 @@ search configuration (`SetSearchCriteria`, `SetStoreName`, `SetStoreScope`) and 
 == Motivation
 
 When a TLS server requests mutual authentication (client certificate), the framework calls
-`TLS_ClientCertProvider.GetClientCert`. Without an implementation the handshake fails with
-`TLS_CLIENT_CERT_NOT_PROVIDED`.
+`TLS_ClientCertProvider.GetClientCert`. Without a provider (or without a certificate) the client
+goes on without a certificate since C.2.7; when the server requires one, the handshake fails.
 
 Two typical scenarios:
 
@@ -169,6 +173,7 @@ OCall pConfig::TLS_Connection_Config.SetClientCertProvider, [xsi].pClientCertPro
 
 When the server requests mutual authentication (`SEC_I_INCOMPLETE_CREDENTIALS`), the framework
 calls `GetClientCert` automatically and repeats the handshake with the client certificate.
+If it returns none, the handshake goes on without a certificate.
 
 == Required library (variant B only)
 

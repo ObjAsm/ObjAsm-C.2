@@ -1,6 +1,6 @@
 = TLS NetCom Developer Schema
 :author: ObjAsm
-:revdate: 2026-11-29
+:revdate: 2026-12-02
 :toc:
 
 == Purpose
@@ -544,7 +544,9 @@ and therefore usually more precise than the code in `OnError`:
 | Validator: name does not match, untrusted root, expired, wrong usage
 
 | `TLS_CLIENT_CERT_REQUIRED` (111111135), `TLS_CLIENT_CERT_NOT_PROVIDED` (111111136)
-| The server requests a client certificate, no provider set resp. the provider returns none
+| Only on a second request in the same handshake. Without a certificate the client goes on
+without one since `TLS_SChannelContext` C.2.7; when the server requires one, the handshake fails
+with its alert (against OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 
 | `TLS_SERVER_CERT_REQUIRED` (111111137), `TLS_SERVER_CERT_NOT_PROVIDED` (111111138)
 | Server without provider resp. the provider returns no certificate (with private key)

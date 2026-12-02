@@ -1,13 +1,18 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.6
+; Version:    C.2.7
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.7
+;               - A client certificate request of the server no longer aborts the handshake when
+;                 there is no provider or it returns no certificate: ISC is repeated with the
+;                 current credentials, SChannel sends an empty certificate list and the server
+;                 decides (optional client authentication).
 ;             Version C.2.6
 ;               - Shutdown applies SCHANNEL_SHUTDOWN also when it answers the peer's close_notify.
 ;                 Without it, the answer was a renegotiation instead of the close_notify
@@ -1225,22 +1230,25 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     ; --- Server requests a client certificate ---
     OCall xsi.FreeToken, addr OutBuffer
 
-    ; Only one attempt - avoid an endless loop if the server rejects our certificate
+    ; Only one attempt - avoid an endless loop if SChannel asks again
     .if bClientCertTried != FALSE
       mov [xsi].dLastError, TLS_CLIENT_CERT_NOT_PROVIDED
+      .if [xsi].pClientCertProvider == NULL
+        mov [xsi].dLastError, TLS_CLIENT_CERT_REQUIRED
+      .endif
       jmp @@HandshakeFailed
     .endif
     mov bClientCertTried, TRUE
 
+    ; No certificate: repeat ISC with the current credentials. SChannel sends an empty
+    ; certificate list, the server goes on (optional request) or ends the handshake with an
+    ; alert (certificate required).
     .if [xsi].pClientCertProvider == NULL
-      mov [xsi].dLastError, TLS_CLIENT_CERT_REQUIRED
-      jmp @@HandshakeFailed
+      jmp @@RetryISC
     .endif
-
     OCall [xsi].pClientCertProvider::TLS_ClientCertProvider.GetClientCert
     .if xax == NULL
-      mov [xsi].dLastError, TLS_CLIENT_CERT_NOT_PROVIDED
-      jmp @@HandshakeFailed
+      jmp @@RetryISC
     .endif
     mov pCertContext, xax
 

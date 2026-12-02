@@ -255,7 +255,9 @@ would run in plaintext without `pTLSContext`.
 
 When a server requests a client certificate (`SEC_I_INCOMPLETE_CREDENTIALS`), the client gets
 it once from the `TLS_ClientCertProvider`, recreates the credentials and repeats
-`InitializeSecurityContext` with the same input data.
+`InitializeSecurityContext` with the same input data. Without a provider, or when it returns no
+certificate, the client repeats `InitializeSecurityContext` with the current credentials:
+SChannel sends an empty certificate list and the server decides (since C.2.7, O43).
 
 === Renegotiation (TLS 1.2) and Post-Handshake Messages (TLS 1.3)
 

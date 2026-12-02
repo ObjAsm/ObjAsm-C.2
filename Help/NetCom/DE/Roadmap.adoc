@@ -34,7 +34,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O42 | Nutzdaten während einer TLS-1.2-Renegotiation gehen verloren | Geplant | <<o42>>
-| O43 | Optionale Client-Zertifikat-Anforderung bricht den Handshake ab | Geplant | <<o43>>
 | O4  | Handshake hängt bei vollem Reassembly-Buffer | Offen | <<o4>>
 | O6  | Cipher-Suite-Array wird nicht kopiert | Offen | <<o6>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
@@ -150,19 +149,6 @@ verteilen (Byte 0 des Record-Headers, auch bei verschlüsselten Records lesbar):
 `Decrypt` und `DeliverPlaintext`, ChangeCipherSpec, Alert und Handshake (20–22) an ISC/ASC. Vorher
 prüfen, ob `DecryptMessage` während der Renegotiation entschlüsselt. Zusammen mit O41 umsetzen.
 
-[[o43]]
-=== O43 – Optionale Client-Zertifikat-Anforderung bricht den Handshake ab (Geplant, mittel)
-
-Fordert ein Server ein Client-Zertifikat an (`SEC_I_INCOMPLETE_CREDENTIALS`) und ist kein
-`TLS_ClientCertProvider` gesetzt, bricht der Client mit `TLS_CLIENT_CERT_REQUIRED` ab, auch wenn
-der Server das Zertifikat nur optional anfordert (`openssl s_server -verify`, IIS
-„Clientzertifikate annehmen“, nginx `ssl_verify_client optional`). Das gilt für den ersten
-Handshake und für eine Renegotiation.
-
-Vorgesehen: ohne Provider (oder wenn er kein Zertifikat liefert) `InitializeSecurityContext` mit
-denselben Credentials erneut aufrufen. SChannel sendet dann eine leere Zertifikatsliste, und der
-Server entscheidet.
-
 [[o4]]
 === O4 – Handshake hängt bei vollem Reassembly-Buffer (Offen, niedrig)
 
@@ -267,6 +253,7 @@ Zur Einordnung der Proposals:
 * Server-seitiges SNI: `TLS-Architecture.adoc`, Abschnitt „Server-seitiges SNI (Multi-vhost)“.
 * NetCom ohne TLS-Code und `TLS_Context.ApplyConfig` (O38, O39): `CHANGELOG.adoc`.
 * Antwort auf das close_notify des Peers mit `ApplyControlToken` (O7): `CHANGELOG.adoc`.
+* Client ohne Zertifikat bei optionaler Zertifikatsanforderung (O43): `CHANGELOG.adoc`.
 
 == Vorgehen bei Änderungen
 

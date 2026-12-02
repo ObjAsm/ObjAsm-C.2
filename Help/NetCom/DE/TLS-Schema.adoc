@@ -1,6 +1,6 @@
 = TLS-NetCom Entwickler-Schema
 :author: ObjAsm
-:revdate: 2026-11-29
+:revdate: 2026-12-02
 :toc:
 
 == Zweck
@@ -544,7 +544,9 @@ oder die Zertifikatsprüfung fehlschlägt. `dError` ist die ursprüngliche Ursac
 | Validator: Name passt nicht, nicht vertrauenswürdige Root, abgelaufen, falsche Verwendung
 
 | `TLS_CLIENT_CERT_REQUIRED` (111111135), `TLS_CLIENT_CERT_NOT_PROVIDED` (111111136)
-| Server fordert Client-Zertifikat, kein Provider gesetzt bzw. Provider liefert keins
+| Nur bei einer zweiten Anforderung im selben Handshake. Ohne Zertifikat setzt der Client den
+Handshake seit `TLS_SChannelContext` C.2.7 ohne fort; verlangt der Server eines, scheitert der
+Handshake mit dessen Alert (gegen OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 
 | `TLS_SERVER_CERT_REQUIRED` (111111137), `TLS_SERVER_CERT_NOT_PROVIDED` (111111138)
 | Server ohne Provider bzw. Provider liefert kein Zertifikat (mit privatem Schlüssel)

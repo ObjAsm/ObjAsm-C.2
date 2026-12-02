@@ -252,7 +252,9 @@ liefe die Connection ohne `pTLSContext` im Klartext.
 
 Fordert ein Server ein Client-Zertifikat an (`SEC_I_INCOMPLETE_CREDENTIALS`), holt der Client
 es einmalig vom `TLS_ClientCertProvider`, erzeugt die Credentials neu und wiederholt
-`InitializeSecurityContext` mit denselben Eingabedaten.
+`InitializeSecurityContext` mit denselben Eingabedaten. Gibt es keinen Provider oder liefert er
+kein Zertifikat, wiederholt der Client `InitializeSecurityContext` mit den bisherigen Credentials:
+SChannel sendet eine leere Zertifikatsliste, und der Server entscheidet (seit C.2.7, O43).
 
 === Renegotiation (TLS 1.2) und Post-Handshake-Nachrichten (TLS 1.3)
 
