@@ -500,8 +500,13 @@ MethodEnd
 
 | Decryption failed
 | `TLS_DECRYPT_ERROR` (111111133)
-| `DecryptMessage` failed (damaged data, replay attack). The connection is torn down
-  abortively at once.
+| `DecryptMessage` failed (damaged data, replay attack, fatal alert of the peer: `dLastError` =
+  `SEC_E_ILLEGAL_MESSAGE`). The connection is torn down abortively at once.
+
+| Application data during a renegotiation
+| `TLS_RENEGOTIATION_DATA_LOST` (111111145)
+| The peer sends application data during a TLS 1.2 renegotiation; SChannel cannot deliver it. The
+  connection is torn down abortively at once instead of losing data silently.
 
 | Handshake timeout
 | `TLS_HANDSHAKE_TIMEOUT` (111111142)

@@ -22,9 +22,24 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   `ssl_verify_client optional`). Verlangt der Server ein Zertifikat, endet der Handshake mit
   seinem Alert (gegen OpenSSL: `SEC_E_ILLEGAL_MESSAGE`), oder der Server trennt nach dem Handshake
   (SChannel-Server wie der TLS-Test-Server). `TLS_SChannelContext.inc` C.2.7 (O43).
+* Lehnt `ValidatePeer` das Zertifikat der Gegenstelle ab, sendet der Kontext vor dem Trennen einen
+  fatalen Alert passend zum Grund, z.B. `bad_certificate` (42), `handshake_failure` (40) ohne
+  Client-Zertifikat oder `unknown_ca` (48). OpenSSL-Gegenstellen melden den Alert,
+  SChannel-Gegenstellen `SEC_E_ILLEGAL_MESSAGE` (in NetCom `TLS_DECRYPT_ERROR`); bisher sahen sie
+  nur ein TCP-FIN (`TLS_TRUNCATED`). Anwendungen sollten in `OnHandshakeFailed` nicht abortiv
+  schließen (`Close, TRUE`), sonst verwirft der RST den Alert; der TLS-Test-Server schließt jetzt
+  mit `Close, FALSE`. `TLS_SChannelContext.inc` C.2.8 (O45).
 
 === Behoben
 
+* Nutzdaten, die die Gegenstelle während einer TLS-1.2-Renegotiation sendet, gingen ohne Meldung
+  verloren: SChannel verwirft sie in ISC/ASC und kann sie auch mit `DecryptMessage` nicht
+  liefern. Solche Records werden jetzt erkannt (`TLS_Context.ClassifyHandshakeData`), und die
+  Verbindung endet mit `OnError` + `TLS_RENEGOTIATION_DATA_LOST` (111111145) statt mit einer
+  Lücke im Datenstrom. `TLS_Context.inc` C.2.6, `NetComConnection.inc` C.1.7,
+  `TLS_SChannelContext.inc` C.2.8 (O42).
+* `TLS_SChannelContext.GetNegotiatedProtocol` lieferte immer 0; jetzt das Protokoll des letzten
+  Handshakes (`SP_PROT_xxx`). `TLS_SChannelContext.inc` C.2.8.
 * Schloss die Gegenstelle zuerst mit close_notify, antwortete `TLS_SChannelContext.Shutdown`
   nicht mit dem eigenen close_notify, sondern mit einer Renegotiation-Aufforderung (Server:
   HelloRequest, Client: ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` wurde in diesem Fall

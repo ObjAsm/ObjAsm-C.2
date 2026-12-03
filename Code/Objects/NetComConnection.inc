@@ -1,9 +1,13 @@
 ; ==================================================================================================
 ; Title:      NetComConnection.inc
 ; Author:     G. Friedrich
-; Version:    C.1.6
+; Version:    C.1.7
 ; Purpose:    ObjAsm support of NetComConnection objects.
-; Notes:      Version C.1.6, November 2026
+; Notes:      Version C.1.7, December 2026
+;               - TLS 1.2 renegotiation: application data that arrives during the renegotiation
+;                 handshake ends the connection with TLS_RENEGOTIATION_DATA_LOST; SChannel cannot
+;                 deliver it and discarded it silently before (TLS_Context.ClassifyHandshakeData).
+;             Version C.1.6, November 2026
 ;               - ApplyTLSConfig removed: Admit and OnConnected pass the TLS_Connection_Config
 ;                 returned by OnConfigureTLS to TLS_Context.ApplyConfig.
 ;             Version C.1.5, November 2026
@@ -1589,6 +1593,18 @@ Method NetComConnection.OnReceivedTLS, uses xbx xdi xsi, pIOJob:PIOJOB
     jmp @@Cycle                                         ; Need more data
   .endif
   mov dBefore, eax
+  ; TLS 1.2 renegotiation: SChannel cannot deliver application data that the peer sends during
+  ; the renegotiation handshake (ISC/ASC discard it silently, DecryptMessage refuses it).
+  ; End the connection instead of losing data (TLS_Context.ClassifyHandshakeData).
+  OCall pTLSCtx::TLS_Context.ClassifyHandshakeData, \
+        [xbx].$Obj(TLS_Context).pReassemblyBuffer, dBefore
+  .if eax == TLS_HSDATA_APPDATA
+    OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_RENEGOTIATION_DATA_LOST
+    OCall xsi.QueueDestroy
+    OCall xsi.Close, TRUE
+    jmp @@Done
+  .endif
+  mov xbx, pTLSCtx
   OCall pTLSCtx::TLS_Context.ProcessHandshakeData, \
         [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
         [xbx].$Obj(TLS_Context).dReassemblyUsed, xsi
@@ -1603,8 +1619,16 @@ Method NetComConnection.OnReceivedTLS, uses xbx xdi xsi, pIOJob:PIOJOB
   .elseif eax == TLS_STATE_HANDSHAKE
     mov xbx, pTLSCtx
     mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-    .if eax != 0 && eax != dBefore
-      jmp @@HandshakeLoop                               ; Progress made, more data left
+    .if eax != 0
+      .if eax != dBefore
+        jmp @@HandshakeLoop                             ; Progress made, more data left
+      .endif
+      ; No progress: application data of a renegotiation in front ends the connection
+      OCall pTLSCtx::TLS_Context.ClassifyHandshakeData, \
+            [xbx].$Obj(TLS_Context).pReassemblyBuffer, dBefore
+      .if eax == TLS_HSDATA_APPDATA
+        jmp @@HandshakeLoop
+      .endif
     .endif
     jmp @@Cycle                                         ; Incomplete message - need more data
   .endif

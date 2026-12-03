@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Context.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.5
+; Version:    C.2.6
 ; Purpose:    ObjAsm TLS/SSL encryption support for the NetCom framework.
 ;             Defines TLS state constants, search type constants, error codes, and the abstract
 ;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
@@ -9,6 +9,10 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
 ; Notes:      Applications that use TLS load this object before NetCom (MakeObjects or LoadObjects);
 ;             NetCom itself includes only its definition, so NetCom without TLS links no TLS code.
+;             Version C.2.6
+;               - New virtual method ClassifyHandshakeData: detects application data records that
+;                 arrive during a TLS 1.2 renegotiation (SChannel cannot deliver them); new error
+;                 code TLS_RENEGOTIATION_DATA_LOST.
 ;             Version C.2.5
 ;               - New abstract method ApplyConfig: transfers a TLS_Connection_Config to the
 ;                 context (replaces NetComConnection.ApplyTLSConfig, NetCom no longer needs the
@@ -40,6 +44,16 @@ TLS_STATE_ERROR             equ   4         ;TLS error state, connection must be
 
 
 ; ==================================================================================================
+;    Handshake Data Actions (TLS_Context.ClassifyHandshakeData)
+; ==================================================================================================
+
+TLS_HSDATA_HANDSHAKE        equ   0         ;Pass the data to ProcessHandshakeData
+TLS_HSDATA_APPDATA          equ   1         ;Application data record first (renegotiation)
+
+TLS_RECORD_APPLICATION_DATA equ   23        ;TLS record content type application_data
+
+
+; ==================================================================================================
 ;    TLS Certificate Search Type Constants
 ; ==================================================================================================
 
@@ -68,6 +82,7 @@ AddErrMsg TLS_CONFIG_DURING_HANDSHAKE,    "TLS configuration change not allowed 
 AddErrMsg TLS_HANDSHAKE_TIMEOUT,          "TLS handshake timeout"
 AddErrMsg TLS_TRUNCATED,                  "TLS connection ended by the peer without close_notify"
 AddErrMsg TLS_SHUTDOWN_FAILED,            "TLS shutdown failed, no close_notify sent"
+AddErrMsg TLS_RENEGOTIATION_DATA_LOST,    "TLS application data received during a renegotiation, it cannot be delivered"
 
 
 ; ==================================================================================================
@@ -141,6 +156,8 @@ Object TLS_Context, TLS_ContextID, Primer
   VirtualMethod     SetMutualAuth,          DWORD         ; TRUE/FALSE (server: request + require client cert)
   VirtualMethod     GetNegotiatedProtocol                 ; Return in eax
   VirtualMethod     GetNegotiatedCipherSuite              ; Return in eax
+  VirtualMethod     ClassifyHandshakeData,  POINTER, DWORD  ; pData, dDataSize
+                                                          ; -> eax = TLS_HSDATA_xxx, edx = BYTEs
 
   ; --- Instance variables ---
   DefineVariable    pCertValidator,       POINTER,  NULL
@@ -255,6 +272,61 @@ MethodEnd
 
 Method TLS_Context.GetNegotiatedProtocol
   xor eax, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.ClassifyHandshakeData
+; Purpose:    Classifies buffered data in TLS_STATE_HANDSHAKE.
+;             During a TLS 1.2 renegotiation the peer may still send application data with the
+;             old keys until its ChangeCipherSpec. SChannel cannot deliver it: ISC/ASC discard
+;             such a record silently, and DecryptMessage returns SEC_E_CONTEXT_EXPIRED from the
+;             SEC_I_RENEGOTIATE on. ProcessHandshakeData therefore passes only the records in
+;             front of the first application data record to ISC/ASC, and the receive path ends
+;             the connection with TLS_RENEGOTIATION_DATA_LOST instead of losing data silently.
+;             The content type is byte 0 of the record header, readable also for encrypted
+;             records. Not used for the first handshake and for TLS 1.3, where every encrypted
+;             record has the outer type application_data.
+; Arguments:  Arg1: -> Buffered data (starts with a record header).
+;             Arg2: Data size in BYTEs.
+; Return:     eax = TLS_HSDATA_HANDSHAKE: pass the data to ProcessHandshakeData.
+;                   TLS_HSDATA_APPDATA:   an application data record comes first.
+;             edx = BYTEs for ISC/ASC: the records in front of the first application data record,
+;                   or all data.
+
+Method TLS_Context.ClassifyHandshakeData, uses xbx xsi, pData:POINTER, dDataSize:DWORD
+  local dAction:DWORD, dRun:DWORD
+
+  SetObject xsi
+  mov dAction, TLS_HSDATA_HANDSHAKE
+  m2m dRun, dDataSize, eax
+  .if [xsi].bHandshakeDone != FALSE                     ;Renegotiation, not the first handshake
+    OCall xsi.GetNegotiatedProtocol
+    .if eax != 0
+      .ifBitClr eax, SP_PROT_TLS1_3
+        mov xbx, pData
+        xor ecx, ecx                                    ;ecx = offset of the current record
+        .while ecx < dDataSize
+          mov eax, dDataSize
+          sub eax, ecx
+          .break .if eax < 5                            ;Incomplete record header
+          movzx edx, BYTE ptr [xbx + xcx + 3]           ;Record length (big endian)
+          shl edx, 8
+          mov dl, BYTE ptr [xbx + xcx + 4]
+          add edx, 5                                    ;+ record header
+          .if BYTE ptr [xbx + xcx] == TLS_RECORD_APPLICATION_DATA
+            mov dRun, ecx
+            .if ecx == 0
+              mov dAction, TLS_HSDATA_APPDATA
+            .endif
+            .break
+          .endif
+          add ecx, edx
+        .endw
+      .endif
+    .endif
+  .endif
+  mov eax, dAction
+  mov edx, dRun
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

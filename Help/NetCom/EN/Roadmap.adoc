@@ -33,8 +33,6 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 | O37 | Handle model: connections only by their ID | Open | <<o37>>
 | –   | Thread-safe UI notifications | Idea | <<ui>>
 | O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
-| O42 | Application data during a TLS 1.2 renegotiation is lost | Planned | <<o42>>
-| O45 | No alert when the certificate check fails | Idea | <<o45>>
 | O4  | Handshake stalls with a full reassembly buffer | Open | <<o4>>
 | O6  | Cipher suite array is not copied | Open | <<o6>>
 | O8  | No revocation check | Idea | <<o8>>
@@ -132,37 +130,6 @@ Intended: test on Windows 11 / Server 2022; switch to `SCH_CREDENTIALS`
 (`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). The cipher restriction
 then goes through `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
 
-[[o42]]
-=== O42 – Application data during a TLS 1.2 renegotiation is lost (Planned, high)
-
-When the server requests a renegotiation and then still sends application data before its
-ServerHello, `OnReceivedTLS` passes these records to `InitializeSecurityContext` as well in the
-state `TLS_STATE_HANDSHAKE`. SChannel discards them without an error (`SEC_I_CONTINUE_NEEDED`
-without output); the application never gets the data. TLS 1.2 allows application data until the
-peer's ChangeCipherSpec. Measured with the TLS Test client against `openssl s_server` (Windows
-10); the server side (`AcceptSecurityContext`) is probably affected the same way. The
-renegotiation itself works (`s_server` commands `r` and `R` with a client certificate).
-
-Intended: in the state `TLS_STATE_HANDSHAKE`, dispatch every complete record by its content type
-(byte 0 of the record header, readable also for encrypted records): application data (23) to
-`Decrypt` and `DeliverPlaintext`, ChangeCipherSpec, alert and handshake (20–22) to ISC/ASC. Check
-first that `DecryptMessage` decrypts during the renegotiation. Do it together with O41.
-
-[[o45]]
-=== O45 – No alert when the certificate check fails (Idea, low)
-
-When `ValidatePeer` rejects the peer's certificate, the context ends the connection with a TCP
-FIN only (`Disconnect(SD_BOTH)` in the state ERROR). At this point SChannel has completed the
-handshake already (`SEC_E_OK`); the peer therefore reports a successful handshake followed by a
-broken connection. A client without a certificate sees `OnHandshakeComplete` and a disconnect at
-our server with mutual authentication; our server sees `TLS_TRUNCATED` from a client that rejects
-the server name.
-
-Intended: send a fatal alert before disconnecting (`ApplyControlToken` with a `SCHANNEL_ALERT`
-token, then ISC/ASC for the alert record), matching the reason, e.g. `handshake_failure` (40)
-without a client certificate, `bad_certificate` (42), `certificate_expired` (45), `unknown_ca`
-(48). To verify: whether SChannel still generates an alert after `SEC_E_OK`.
-
 [[o4]]
 === O4 – Handshake stalls with a full reassembly buffer (Open, low)
 
@@ -249,6 +216,8 @@ touched the next time.
 | Rejecting renegotiation (`bAllowRenegotiation`)
 | Idea
 | `Proposals/Renegotiation-Proposal.adoc`. The handling of renegotiation itself is implemented.
+  With SChannel the client cannot ignore a HelloRequest (`DecryptMessage` then returns only
+  `SEC_E_CONTEXT_EXPIRED`); rejecting therefore means ending the connection.
 
 | OpenSSL as a second TLS engine
 | Idea
@@ -266,6 +235,10 @@ For classifying the proposals:
 * NetCom without TLS code and `TLS_Context.ApplyConfig` (O38, O39): `CHANGELOG.adoc`.
 * Answering the peer's close_notify with `ApplyControlToken` (O7): `CHANGELOG.adoc`.
 * Client without a certificate on an optional certificate request (O43): `CHANGELOG.adoc`.
+* Application data during a TLS 1.2 renegotiation ends the connection, SChannel cannot deliver it
+  (O42): `TLS-Architecture.adoc`, section "Renegotiation".
+* Fatal alert when the certificate check fails (O45): `TLS-Architecture.adoc`, section
+  "ValidatePeer".
 
 == How to make changes
 

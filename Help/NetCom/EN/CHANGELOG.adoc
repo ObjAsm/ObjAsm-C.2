@@ -22,9 +22,23 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   `ssl_verify_client optional`). When the server requires a certificate, the handshake ends with
   its alert (against OpenSSL: `SEC_E_ILLEGAL_MESSAGE`), or the server disconnects after the
   handshake (SChannel servers such as the TLS Test server). `TLS_SChannelContext.inc` C.2.7 (O43).
+* When `ValidatePeer` rejects the peer's certificate, the context sends a fatal alert matching the
+  reason before it disconnects, e.g. `bad_certificate` (42), `handshake_failure` (40) without a
+  client certificate or `unknown_ca` (48). OpenSSL peers report the alert, SChannel peers
+  `SEC_E_ILLEGAL_MESSAGE` (in NetCom `TLS_DECRYPT_ERROR`); before, they saw a TCP FIN only
+  (`TLS_TRUNCATED`). Applications should not close abortively in `OnHandshakeFailed`
+  (`Close, TRUE`), the RST discards the alert; the TLS Test server now closes with
+  `Close, FALSE`. `TLS_SChannelContext.inc` C.2.8 (O45).
 
 === Fixed
 
+* Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
+  SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records
+  are detected now (`TLS_Context.ClassifyHandshakeData`), and the connection ends with `OnError` +
+  `TLS_RENEGOTIATION_DATA_LOST` (111111145) instead of a gap in the data stream.
+  `TLS_Context.inc` C.2.6, `NetComConnection.inc` C.1.7, `TLS_SChannelContext.inc` C.2.8 (O42).
+* `TLS_SChannelContext.GetNegotiatedProtocol` always returned 0; now it returns the protocol of the
+  last handshake (`SP_PROT_xxx`). `TLS_SChannelContext.inc` C.2.8.
 * When the peer closed first with close_notify, `TLS_SChannelContext.Shutdown` did not answer with
   its own close_notify but with a renegotiation request (server: HelloRequest, client:
   ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` was skipped in this case.

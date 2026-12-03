@@ -22,7 +22,11 @@ Renegotiation (`bAllowRenegotiation`, `TLS_RENEGOTIATION_REJECTED`), siehe `../R
 
 NOTE: Stand 2026-12-02: Die vom Server angestoßene Renegotiation (`openssl s_server`, Befehle
 `r` und `R` mit Client-Zertifikat) ist im Client erneut getestet und funktioniert. Nutzdaten, die
-während der Renegotiation ankommen, gehen dabei verloren (O42, `../Roadmap.adoc`).
+die Gegenstelle während der Renegotiation sendet, kann SChannel nicht liefern; sie beenden die
+Verbindung mit `TLS_RENEGOTIATION_DATA_LOST` (O42, `../TLS-Architecture.adoc`). Einen HelloRequest
+zu ignorieren ist mit SChannel nicht möglich: Nach `SEC_I_RENEGOTIATE` liefert `DecryptMessage`
+nur noch `SEC_E_CONTEXT_EXPIRED`, solange ISC den Handshake nicht führt. Eine Ablehnung
+(`bAllowRenegotiation`) kann die Verbindung deshalb nur beenden.
 
 == Hintergrund
 

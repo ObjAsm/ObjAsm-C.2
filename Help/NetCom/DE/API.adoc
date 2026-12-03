@@ -212,6 +212,9 @@ Zertifikats-HRESULT (`CERT_E_xxx`, z.B. `800B010Fh` = Name passt nicht, `800B010
 nicht vertrauenswürdige Root) oder ein `TLS_xxx`-Code (z.B. `TLS_SERVER_CERT_REQUIRED`).
 Danach wird `OnError` mit `TLS_HANDSHAKE_FAILED` bzw. `TLS_CERTIFICATE_INVALID` aufgerufen und
 die Verbindung getrennt. `dError` protokollieren – nur hier ist die genaue Ursache sichtbar.
+Hat der Kontext das Zertifikat der Gegenstelle abgelehnt, hat er ihr einen fatalen Alert
+geschickt: hier nicht abortiv schließen (`Close, TRUE`), der RST verwirft den Alert;
+`QueueDestroy` + `Close, FALSE` gibt die Verbindung ebenso sofort frei.
 Kann der Handshake gar nicht erst gestartet werden (z.B. `AcquireCredentialsHandle` scheitert
 in `StartClientHandshake`), erhalten beide Callbacks denselben `TLS_xxx`-Code
 (z.B. `TLS_CREDENTIAL_ERROR`). Ebenso bei `TLS_HANDSHAKE_TIMEOUT` (Handshake nach

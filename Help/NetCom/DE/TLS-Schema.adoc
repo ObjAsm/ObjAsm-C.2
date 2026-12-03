@@ -500,8 +500,13 @@ MethodEnd
 
 | Entschlüsselung fehlgeschlagen
 | `TLS_DECRYPT_ERROR` (111111133)
-| `DecryptMessage` fehlgeschlagen (beschädigte Daten, Replay-Angriff). Die Verbindung wird
-  sofort abortiv abgebaut.
+| `DecryptMessage` fehlgeschlagen (beschädigte Daten, Replay-Angriff, fataler Alert der
+  Gegenstelle: `dLastError` = `SEC_E_ILLEGAL_MESSAGE`). Die Verbindung wird sofort abortiv abgebaut.
+
+| Nutzdaten während einer Renegotiation
+| `TLS_RENEGOTIATION_DATA_LOST` (111111145)
+| Die Gegenstelle sendet während einer TLS-1.2-Renegotiation Nutzdaten; SChannel kann sie nicht
+  liefern. Die Verbindung wird sofort abortiv abgebaut, statt Daten still zu verlieren.
 
 | Handshake-Timeout
 | `TLS_HANDSHAKE_TIMEOUT` (111111142)

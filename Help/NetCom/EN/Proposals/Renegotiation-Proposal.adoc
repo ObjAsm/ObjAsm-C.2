@@ -21,8 +21,12 @@ branch the decrypt loop calls `ProcessHandshakeData` at once, also with 0 bytes 
 `TLS_RENEGOTIATION_REJECTED`) is not implemented, see `../Roadmap.adoc`.
 
 NOTE: As of 2026-12-02 the server-initiated renegotiation (`openssl s_server`, commands `r` and
-`R` with a client certificate) is tested again on the client side and works. Application data
-that arrives during the renegotiation is lost (O42, `../Roadmap.adoc`).
+`R` with a client certificate) is tested again on the client side and works. SChannel cannot
+deliver application data that the peer sends during the renegotiation; it ends the connection
+with `TLS_RENEGOTIATION_DATA_LOST` (O42, `../TLS-Architecture.adoc`). Ignoring a HelloRequest is
+not possible with SChannel: after `SEC_I_RENEGOTIATE`, `DecryptMessage` returns only
+`SEC_E_CONTEXT_EXPIRED` as long as ISC does not run the handshake. A rejection
+(`bAllowRenegotiation`) can therefore only end the connection.
 
 == Background
 

@@ -287,9 +287,15 @@ ISC still needs a call (with empty input) to generate the ClientHello.
 NOTE: TLS 1.3 has no renegotiation, but SChannel reports post-handshake messages through the
 same status. The path is therefore relevant for TLS 1.2 and 1.3.
 
-WARNING: Application data that arrives during a TLS 1.2 renegotiation before the peer's
-ChangeCipherSpec goes to ISC/ASC as well in the state `TLS_STATE_HANDSHAKE`; SChannel discards
-it (O42, `Roadmap.adoc`).
+IMPORTANT: SChannel cannot deliver application data that the peer sends during a TLS 1.2
+renegotiation (after its HelloRequest resp. ClientHello, before its ChangeCipherSpec): ISC/ASC
+discard such a record without an error, and from `SEC_I_RENEGOTIATE` on `DecryptMessage` returns
+`SEC_E_CONTEXT_EXPIRED` (also when ISC is not called). `TLS_Context.ClassifyHandshakeData` finds
+such records by their content type (23, readable in the record header also when encrypted);
+`ProcessHandshakeData` passes only the records in front of them to ISC/ASC, and `OnReceivedTLS`
+ends the connection with `OnError` + `TLS_RENEGOTIATION_DATA_LOST` instead of losing data silently
+(O42, since `TLS_SChannelContext` C.2.8 / `NetComConnection` C.1.7). Not used for TLS 1.3. For the
+same reason a HelloRequest cannot be ignored.
 
 == Shutdown Path
 
@@ -511,6 +517,17 @@ becomes usable. Every error leads to `TLS_CERTIFICATE_INVALID`, the reason is in
   The server credentials set `SCH_CRED_NO_SYSTEM_MAPPER`: SChannel does not map client
   certificates to a Windows account.
 |===
+
+If the check fails, the context sends a fatal alert before it disconnects
+(`SendValidationAlert`, since C.2.8): `handshake_failure` (40) without a client certificate,
+`certificate_expired` (45), `certificate_revoked` (44), `unknown_ca` (48) for an untrusted root
+or chain, `unsupported_certificate` (43) for a wrong key usage, `access_denied` (49) for
+`E_ACCESSDENIED` of an own validator, otherwise `bad_certificate` (42). The handshake is complete
+at this point (`SEC_E_OK`), so the alert is encrypted; a client that our server rejects has
+received the server's Finished already and sees `OnHandshakeComplete` before the alert. OpenSSL
+peers report the alert, a SChannel peer `SEC_E_ILLEGAL_MESSAGE` (NetCom: `TLS_DECRYPT_ERROR`). The
+application must not close abortively in `OnHandshakeFailed` (`Close, TRUE`), the RST discards the
+alert; `QueueDestroy` + `Close, FALSE` frees the connection at once as well.
 
 The base implementations in `TLS_CertValidator` forward: `ValidateEx` to
 `Validate(pCert, pszServerName)`, `ValidateClientEx` to `ValidateClient(pCert)` and that one

@@ -210,6 +210,9 @@ The handshake failed or the peer certificate was rejected. `dError` is the origi
 `TLS_xxx` code (e.g. `TLS_SERVER_CERT_REQUIRED`). Afterwards `OnError` is called with
 `TLS_HANDSHAKE_FAILED` or `TLS_CERTIFICATE_INVALID` and the connection is disconnected.
 Log `dError` - it is the only place where the precise reason is visible.
+When the context rejected the peer's certificate, it has sent a fatal alert to the peer: do not
+close abortively here (`Close, TRUE`), the RST discards the alert; `QueueDestroy` +
+`Close, FALSE` frees the connection at once as well.
 If the handshake cannot even be started (e.g. `AcquireCredentialsHandle` fails in
 `StartClientHandshake`), both callbacks receive the same `TLS_xxx` code
 (e.g. `TLS_CREDENTIAL_ERROR`). The same applies to `TLS_HANDSHAKE_TIMEOUT` (handshake not

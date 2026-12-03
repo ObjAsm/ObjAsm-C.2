@@ -1,13 +1,23 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.7
+; Version:    C.2.8
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.8
+;               - TLS 1.2 renegotiation: ProcessHandshakeData passes only the handshake records in
+;                 front of the first application data record to ISC/ASC, which would discard it
+;                 silently; KeepExtra keeps the data behind them, the receive path reports the
+;                 loss (TLS_Context.ClassifyHandshakeData, TLS_RENEGOTIATION_DATA_LOST).
+;               - GetNegotiatedProtocol returns the protocol of the last handshake
+;                 (SECPKG_ATTR_CONNECTION_INFO).
+;               - A rejected peer certificate (ValidatePeer) is answered with a fatal alert that
+;                 matches the reason (SendValidationAlert); Shutdown and the alert share
+;                 GenerateControlToken.
 ;             Version C.2.7
 ;               - A client certificate request of the server no longer aborts the handshake when
 ;                 there is no provider or it returns no certificate: ISC is repeated with the
@@ -252,6 +262,63 @@ endif
 ifndef SEC_E_CERT_UNKNOWN
   SEC_E_CERT_UNKNOWN          equ   80090327h
 endif
+ifndef SEC_E_NO_CREDENTIALS
+  SEC_E_NO_CREDENTIALS        equ   8009030Eh
+endif
+ifndef E_ACCESSDENIED
+  E_ACCESSDENIED              equ   80070005h
+endif
+
+ifndef SECPKG_ATTR_CONNECTION_INFO
+  SECPKG_ATTR_CONNECTION_INFO equ   5Ah
+endif
+ifndef SecPkgContext_ConnectionInfo
+  SecPkgContext_ConnectionInfo struct
+    dwProtocol      DWORD   ?
+    aiCipher        DWORD   ?
+    dwCipherStrength DWORD  ?
+    aiHash          DWORD   ?
+    dwHashStrength  DWORD   ?
+    aiExch          DWORD   ?
+    dwExchStrength  DWORD   ?
+  SecPkgContext_ConnectionInfo ends
+endif
+
+; Alert control token (ApplyControlToken) and TLS alert numbers (RFC 5246, 7.2)
+ifndef SCHANNEL_ALERT
+  SCHANNEL_ALERT              equ   2
+endif
+ifndef SCHANNEL_ALERT_TOKEN
+  SCHANNEL_ALERT_TOKEN struct
+    dwTokenType     DWORD   ?                   ;SCHANNEL_ALERT
+    dwAlertType     DWORD   ?                   ;TLS1_ALERT_WARNING / TLS1_ALERT_FATAL
+    dwAlertNumber   DWORD   ?                   ;TLS1_ALERT_xxx
+  SCHANNEL_ALERT_TOKEN ends
+endif
+ifndef TLS1_ALERT_FATAL
+  TLS1_ALERT_FATAL                equ   2
+endif
+ifndef TLS1_ALERT_HANDSHAKE_FAILURE
+  TLS1_ALERT_HANDSHAKE_FAILURE    equ   40
+endif
+ifndef TLS1_ALERT_BAD_CERTIFICATE
+  TLS1_ALERT_BAD_CERTIFICATE      equ   42
+endif
+ifndef TLS1_ALERT_UNSUPPORTED_CERT
+  TLS1_ALERT_UNSUPPORTED_CERT     equ   43
+endif
+ifndef TLS1_ALERT_CERTIFICATE_REVOKED
+  TLS1_ALERT_CERTIFICATE_REVOKED  equ   44
+endif
+ifndef TLS1_ALERT_CERTIFICATE_EXPIRED
+  TLS1_ALERT_CERTIFICATE_EXPIRED  equ   45
+endif
+ifndef TLS1_ALERT_UNKNOWN_CA
+  TLS1_ALERT_UNKNOWN_CA           equ   48
+endif
+ifndef TLS1_ALERT_ACCESS_DENIED
+  TLS1_ALERT_ACCESS_DENIED        equ   49
+endif
 ifndef CERT_E_UNTRUSTEDROOT
   CERT_E_UNTRUSTEDROOT        equ   800B0109h
 endif
@@ -357,6 +424,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   RedefineMethod  Shutdown,           POINTER
   RedefineMethod  GetState
   RedefineMethod  ApplyConfig,        POINTER         ; pTLS_Connection_Config
+  RedefineMethod  GetNegotiatedProtocol
 
   VirtualMethod   InitCredentials,    DWORD, POINTER, DWORD  ; dUsage, pSNIHostname, dSNILen
   VirtualMethod   AllocateBuffers
@@ -366,6 +434,8 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    FreeToken,          POINTER         ; -> SecBuffer (free SSPI token)
   StaticMethod    KeepExtra,          POINTER, POINTER, DWORD ; -> SecBuffer, pData, dDataSize
   StaticMethod    ValidatePeer                        ; -> eax = OBJ_OK / TLS_CERTIFICATE_INVALID
+  StaticMethod    GenerateControlToken, POINTER, DWORD, POINTER ; pToken, dTokenSize, -> SecBuffer
+  StaticMethod    SendValidationAlert                 ; Fatal alert after ValidatePeer failed
 
   ; SSPI-Handles
   DefineVariable  hCredential,        CredHandle,     {}
@@ -380,11 +450,11 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   ; Stream sizes (after a successful handshake)
   DefineVariable  StreamSizes,        SecPkgContext_StreamSizes, {}
 
-  ; Verschluesselungspuffer (Senderichtung)
+  ; Encryption buffer (send direction)
   DefineVariable  pEncryptBuffer,     POINTER,        NULL
   DefineVariable  dEncryptBufferSize, DWORD,          0
 
-  ; Ausgehandelte Parameter
+  ; Negotiated parameters (after a successful handshake)
   DefineVariable  dNegotiatedProtocol, DWORD,         0
   DefineVariable  dNegotiatedCipher,  DWORD,          0
 
@@ -1014,29 +1084,33 @@ MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_SChannelContext.KeepExtra
-; Purpose:    Moves unconsumed input (SECBUFFER_EXTRA) to the start of the reassembly buffer and
-;             sets dReassemblyUsed accordingly. If there is no EXTRA buffer, all input was
-;             consumed and dReassemblyUsed is set to 0.
+; Purpose:    Keeps the data that ISC/ASC did not consume: the unconsumed input (SECBUFFER_EXTRA)
+;             and the data behind the input (TLS 1.2 renegotiation: application data that was
+;             not passed to ISC/ASC). Moves it to the start of the reassembly buffer and sets
+;             dReassemblyUsed; 0 if everything was consumed.
 ; Arguments:  Arg1: -> SecBuffer that may have become SECBUFFER_EXTRA (InBuffers[1]).
-;             Arg2: -> Input data passed to ISC/ASC.
-;             Arg3: Input data size.
+;             Arg2: -> Input data passed to ISC/ASC (= start of the reassembly buffer).
+;             Arg3: Input data size (<= dReassemblyUsed).
 ; Return:     Nothing.
 ; Note:       Must be called BEFORE AllocateBuffers may reallocate the reassembly buffer.
 
 Method TLS_SChannelContext.KeepExtra, uses xbx xsi, pExtraBuf:POINTER, pData:POINTER, dDataSize:DWORD
   SetObject xsi
+  mov ecx, [xsi].dReassemblyUsed
+  sub ecx, dDataSize                                    ;ecx = BYTEs behind the input
+  xor eax, eax
   mov xbx, pExtraBuf
-  .if [xbx].SecBuffer.BufferType == SECBUFFER_EXTRA && [xbx].SecBuffer.cbBuffer != 0
-    ; Extra data is at (pData + dDataSize - ExtraBuffer.cbBuffer)
-    mov eax, [xbx].SecBuffer.cbBuffer
-    mov [xsi].dReassemblyUsed, eax
-    mov ecx, dDataSize
-    sub ecx, eax
-    mov xdx, pData
-    add xdx, xcx                                        ;xdx -> start of extra data
+  .if [xbx].SecBuffer.BufferType == SECBUFFER_EXTRA
+    mov eax, [xbx].SecBuffer.cbBuffer                   ;eax = unconsumed input
+  .endif
+  add ecx, eax
+  mov [xsi].dReassemblyUsed, ecx                        ;BYTEs to keep
+  .if ecx != 0
+    ; The data to keep starts at (pData + dDataSize - unconsumed input)
+    mov edx, dDataSize
+    sub edx, eax
+    add xdx, pData
     invoke MemShift, [xsi].pReassemblyBuffer, xdx, [xsi].dReassemblyUsed
-  .else
-    mov [xsi].dReassemblyUsed, 0                        ;All data consumed
   .endif
 MethodEnd
 
@@ -1148,6 +1222,7 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   local pSNIHostname:POINTER
   local dSNILen:DWORD
   local bClientCertTried:DWORD
+  local ConnInfo:SecPkgContext_ConnectionInfo
   local dFailCode:DWORD
 
   SetObject xsi
@@ -1155,6 +1230,12 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   ; Store connection pointer
   m2m [xsi].pConnection, pConnection, xax
   mov bClientCertTried, FALSE
+
+  ; TLS 1.2 renegotiation: ISC/ASC get only the handshake records in front of the first
+  ; application data record (they would discard it silently); KeepExtra keeps the rest, the
+  ; receive path ends the connection with TLS_RENEGOTIATION_DATA_LOST.
+  OCall xsi.ClassifyHandshakeData, pData, dDataSize
+  mov dDataSize, edx
 
   ; Branch: Client vs Server
   .if [xsi].bIsClient == FALSE
@@ -1452,6 +1533,7 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   ; (a) Validate the peer certificate BEFORE the session becomes usable (fail closed)
   OCall xsi.ValidatePeer
   .if eax != OBJ_OK
+    OCall xsi.SendValidationAlert                       ;Tell the peer why it ends (fatal alert)
     mov dFailCode, TLS_CERTIFICATE_INVALID
     jmp @@Fail
   .endif
@@ -1463,6 +1545,13 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   .if eax != SEC_E_OK
     mov [xsi].dLastError, eax
     jmp @@HandshakeFailed
+  .endif
+
+  ; (b2) Negotiated protocol (GetNegotiatedProtocol, ClassifyHandshakeData)
+  lea xbx, [xsi].hSecurityContext
+  invoke QueryContextAttributesA, xbx, SECPKG_ATTR_CONNECTION_INFO, addr ConnInfo
+  .if eax == SEC_E_OK
+    m2m [xsi].dNegotiatedProtocol, ConnInfo.dwProtocol, eax
   .endif
 
   ; (c) Buffers based on StreamSizes (content of the reassembly buffer is preserved)
@@ -1664,13 +1753,10 @@ MethodEnd
 ; Return:     eax = OBJ_OK if the close_notify token was queued, otherwise TLS_SHUTDOWN_FAILED
 ;             (dLastError holds a failed SSPI status; the state is TLS_STATE_ERROR then).
 
-Method TLS_SChannelContext.Shutdown, uses xbx xdi xsi, pConnection:POINTER
+Method TLS_SChannelContext.Shutdown, uses xsi, pConnection:POINTER
   local dStatus:DWORD
   local ShutdownToken:DWORD
   local OutBuffer:SecBuffer
-  local OutBufferDesc:SecBufferDesc
-  local tsExpiry:TimeStamp
-  local dOutAttrs:DWORD
 
   SetObject xsi
 
@@ -1684,79 +1770,9 @@ Method TLS_SChannelContext.Shutdown, uses xbx xdi xsi, pConnection:POINTER
   ; SCHANNEL_SHUTDOWN is needed in every state, also after the peer's close_notify
   ; (TLS_STATE_SHUTDOWN, set by Decrypt on SEC_I_CONTEXT_EXPIRED): without it ISC/ASC start a
   ; renegotiation (server: HelloRequest) instead of generating the close_notify.
-  ; Set the shutdown token type
+  ; Apply the shutdown token and let ISC/ASC generate the close_notify
   mov ShutdownToken, SCHANNEL_SHUTDOWN
-
-  ; Build a SecBufferDesc containing the shutdown token
-  ; This is the input token for ApplyControlToken
-  mov OutBuffer.cbBuffer, sizeof DWORD
-  mov OutBuffer.BufferType, SECBUFFER_TOKEN
-  lea xax, ShutdownToken
-  mov OutBuffer.pvBuffer, xax
-
-  mov OutBufferDesc.ulVersion, SECBUFFER_VERSION
-  mov OutBufferDesc.cBuffers, 1
-  lea xax, OutBuffer
-  mov OutBufferDesc.pBuffers, xax
-
-  ; Apply the shutdown control token to the security context
-  lea xbx, [xsi].hSecurityContext
-  invoke ApplyControlToken, xbx, addr OutBufferDesc
-
-  .if eax != 0
-    ; ApplyControlToken failed - set error state
-    mov [xsi].dLastError, eax
-    mov [xsi].dState, TLS_STATE_ERROR
-    mov eax, TLS_SHUTDOWN_FAILED
-    jmp @@Exit
-  .endif
-
-  ; Now generate the shutdown token to send to the peer
-  ; Re-use OutBuffer for the output
-  mov OutBuffer.cbBuffer, 0
-  mov OutBuffer.BufferType, SECBUFFER_TOKEN
-  mov OutBuffer.pvBuffer, NULL
-
-  mov OutBufferDesc.ulVersion, SECBUFFER_VERSION
-  mov OutBufferDesc.cBuffers, 1
-  lea xax, OutBuffer
-  mov OutBufferDesc.pBuffers, xax
-
-  ; Call InitializeSecurityContext (client) or AcceptSecurityContext (server)
-  ; to generate the actual shutdown token
-  .if [xsi].bIsClient != FALSE
-    ; Client: use InitializeSecurityContext
-    lea xbx, [xsi].hSecurityContext
-    lea xdi, [xsi].hCredential
-    invoke InitializeSecurityContextA, \
-           xdi, \                     ; phCredential
-           xbx, \                     ; phContext (existing)
-           NULL, \                    ; pszTargetName
-           ISC_REQ_SEQUENCE_DETECT or ISC_REQ_REPLAY_DETECT or ISC_REQ_CONFIDENTIALITY or ISC_REQ_ALLOCATE_MEMORY or ISC_REQ_STREAM, \
-           0, \                       ; Reserved1
-           0, \                       ; TargetDataRep
-           NULL, \                    ; pInput (none for shutdown)
-           0, \                       ; Reserved2
-           xbx, \                     ; phNewContext (same)
-           addr OutBufferDesc, \      ; pOutput
-           addr dOutAttrs, \          ; pfContextAttr
-           addr tsExpiry              ; ptsExpiry
-  .else
-    ; Server: use AcceptSecurityContext
-    lea xbx, [xsi].hSecurityContext
-    lea xdi, [xsi].hCredential
-    invoke AcceptSecurityContext, \
-           xdi, \                     ; phCredential
-           xbx, \                     ; phContext (existing)
-           NULL, \                    ; pInput
-           ASC_REQ_SEQUENCE_DETECT or ASC_REQ_REPLAY_DETECT or ASC_REQ_CONFIDENTIALITY or ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_STREAM, \
-           0, \                       ; TargetDataRep
-           xbx, \                     ; phNewContext (same)
-           addr OutBufferDesc, \      ; pOutput
-           addr dOutAttrs, \          ; pfContextAttr
-           addr tsExpiry              ; ptsExpiry
-  .endif
-
+  OCall xsi.GenerateControlToken, addr ShutdownToken, sizeof DWORD, addr OutBuffer
   mov dStatus, eax
 
   ; No more application data from now on
@@ -1784,6 +1800,132 @@ Method TLS_SChannelContext.Shutdown, uses xbx xdi xsi, pConnection:POINTER
   mov eax, OBJ_OK
 
 @@Exit:
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.GenerateControlToken
+; Purpose:    Applies a control token to the security context and lets InitializeSecurityContext
+;             (client) or AcceptSecurityContext (server) generate the resulting message:
+;             SCHANNEL_SHUTDOWN -> close_notify, SCHANNEL_ALERT_TOKEN -> alert record.
+; Arguments:  Arg1: -> Control token.
+;             Arg2: Control token size in BYTEs.
+;             Arg3: -> SecBuffer that receives the output token (SSPI allocated). The caller
+;                   sends it (SendToken) or frees it (FreeToken); it is always initialized.
+; Return:     eax = SECURITY_STATUS of ApplyControlToken or ISC/ASC.
+
+Method TLS_SChannelContext.GenerateControlToken, uses xbx xdi xsi, pToken:POINTER, \
+                                              dTokenSize:DWORD, pOutBuffer:POINTER
+  local InBuffer:SecBuffer
+  local BufferDesc:SecBufferDesc
+  local tsExpiry:TimeStamp
+  local dOutAttrs:DWORD
+
+  SetObject xsi
+  mov xdi, pOutBuffer
+  mov [xdi].SecBuffer.cbBuffer, 0
+  mov [xdi].SecBuffer.BufferType, SECBUFFER_TOKEN
+  mov [xdi].SecBuffer.pvBuffer, NULL
+
+  ; Apply the control token
+  m2m InBuffer.cbBuffer, dTokenSize, eax
+  mov InBuffer.BufferType, SECBUFFER_TOKEN
+  m2m InBuffer.pvBuffer, pToken, xax
+  mov BufferDesc.ulVersion, SECBUFFER_VERSION
+  mov BufferDesc.cBuffers, 1
+  lea xax, InBuffer
+  mov BufferDesc.pBuffers, xax
+  lea xbx, [xsi].hSecurityContext
+  invoke ApplyControlToken, xbx, addr BufferDesc
+  .if eax != SEC_E_OK
+    jmp @@Exit
+  .endif
+
+  ; Generate the message (no input)
+  mov BufferDesc.pBuffers, xdi
+  lea xbx, [xsi].hSecurityContext
+  lea xdi, [xsi].hCredential
+  .if [xsi].bIsClient != FALSE
+    invoke InitializeSecurityContextA, \
+           xdi, \                     ; phCredential
+           xbx, \                     ; phContext (existing)
+           NULL, \                    ; pszTargetName
+           ISC_REQ_SEQUENCE_DETECT or ISC_REQ_REPLAY_DETECT or ISC_REQ_CONFIDENTIALITY or ISC_REQ_ALLOCATE_MEMORY or ISC_REQ_STREAM, \
+           0, \                       ; Reserved1
+           0, \                       ; TargetDataRep
+           NULL, \                    ; pInput
+           0, \                       ; Reserved2
+           xbx, \                     ; phNewContext (same)
+           addr BufferDesc, \         ; pOutput
+           addr dOutAttrs, \          ; pfContextAttr
+           addr tsExpiry              ; ptsExpiry
+  .else
+    invoke AcceptSecurityContext, \
+           xdi, \                     ; phCredential
+           xbx, \                     ; phContext (existing)
+           NULL, \                    ; pInput
+           ASC_REQ_SEQUENCE_DETECT or ASC_REQ_REPLAY_DETECT or ASC_REQ_CONFIDENTIALITY or ASC_REQ_ALLOCATE_MEMORY or ASC_REQ_STREAM, \
+           0, \                       ; TargetDataRep
+           xbx, \                     ; phNewContext (same)
+           addr BufferDesc, \         ; pOutput
+           addr dOutAttrs, \          ; pfContextAttr
+           addr tsExpiry              ; ptsExpiry
+  .endif
+
+@@Exit:
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.SendValidationAlert
+; Purpose:    Sends a fatal alert after ValidatePeer rejected the peer certificate, so the peer
+;             learns why the connection ends instead of seeing a bare FIN. The alert number
+;             follows dLastError: no certificate -> handshake_failure (40), expired (45),
+;             revoked (44), untrusted root / chain -> unknown_ca (48), wrong usage ->
+;             unsupported_certificate (43), E_ACCESSDENIED (own validator) -> access_denied
+;             (49), anything else (e.g. CERT_E_CN_NO_MATCH) -> bad_certificate (42).
+; Arguments:  None.
+; Return:     Nothing. Errors are ignored, the connection is closed anyway.
+
+Method TLS_SChannelContext.SendValidationAlert, uses xsi
+  local AlertToken:SCHANNEL_ALERT_TOKEN
+  local OutBuffer:SecBuffer
+
+  SetObject xsi
+  mov eax, [xsi].dLastError
+  mov ecx, TLS1_ALERT_BAD_CERTIFICATE
+  .if eax == SEC_E_NO_CREDENTIALS || eax == SEC_E_CERT_UNKNOWN
+    mov ecx, TLS1_ALERT_HANDSHAKE_FAILURE
+  .elseif eax == CERT_E_EXPIRED
+    mov ecx, TLS1_ALERT_CERTIFICATE_EXPIRED
+  .elseif eax == CERT_E_REVOKED
+    mov ecx, TLS1_ALERT_CERTIFICATE_REVOKED
+  .elseif eax == CERT_E_UNTRUSTEDROOT || eax == CERT_E_CHAINING || eax == CERT_E_UNTRUSTEDTESTROOT
+    mov ecx, TLS1_ALERT_UNKNOWN_CA
+  .elseif eax == CERT_E_WRONG_USAGE
+    mov ecx, TLS1_ALERT_UNSUPPORTED_CERT
+  .elseif eax == E_ACCESSDENIED
+    mov ecx, TLS1_ALERT_ACCESS_DENIED
+  .endif
+  mov AlertToken.dwAlertNumber, ecx
+  mov AlertToken.dwTokenType, SCHANNEL_ALERT
+  mov AlertToken.dwAlertType, TLS1_ALERT_FATAL
+
+  OCall xsi.GenerateControlToken, addr AlertToken, sizeof SCHANNEL_ALERT_TOKEN, addr OutBuffer
+  .if SDWORD ptr eax >= 0
+    OCall xsi.SendToken, addr OutBuffer
+  .else
+    OCall xsi.FreeToken, addr OutBuffer
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.GetNegotiatedProtocol
+; Purpose:    Returns the protocol of the last completed handshake.
+; Arguments:  None.
+; Return:     eax = SP_PROT_xxx flag (SecPkgContext_ConnectionInfo.dwProtocol) or 0.
+
+Method TLS_SChannelContext.GetNegotiatedProtocol, uses xsi
+  SetObject xsi
+  mov eax, [xsi].dNegotiatedProtocol
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

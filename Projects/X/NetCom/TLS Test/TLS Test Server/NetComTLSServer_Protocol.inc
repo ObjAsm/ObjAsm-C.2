@@ -390,6 +390,8 @@ MethodEnd
 ; Arguments:  Arg1: -> NetComConnection.
 ;             Arg2: Error code.
 ; Return:     Nothing.
+; Note:       Graceful close: a fatal alert of the TLS context (e.g. a rejected client
+;             certificate) is still in the send buffer; an abortive close (RST) would discard it.
 
 Method NetComTLSServerProtocol.OnHandshakeFailed, uses xbx, pConnection:$ObjPtr(NetComConnection), \
                                                        dError:DWORD
@@ -398,7 +400,7 @@ Method NetComTLSServerProtocol.OnHandshakeFailed, uses xbx, pConnection:$ObjPtr(
   DbgHex dError, "NetComTLSServerProtocol.OnHandshakeFailed", "&PROTOCOL_WND_NAME"
   mov xbx, pConnection
   OCall xbx::NetComConnection.QueueDestroy
-  OCall xbx::NetComConnection.Close, TRUE
+  OCall xbx::NetComConnection.Close, FALSE
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
