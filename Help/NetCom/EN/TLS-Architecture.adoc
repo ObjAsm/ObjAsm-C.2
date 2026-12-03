@@ -617,7 +617,7 @@ before or after `NetCom`, each after its ancestors. The sample programs load the
 objects together before `NetCom`:
 
 * `TLS_Context` → abstract TLS base class (before `NetCom`)
-* `TLS_Connection_Config` → immutable TLS configuration container (after `TLS_Context`)
+* `TLS_Connection_Config` → thread-safe TLS configuration container (after `TLS_Context`)
 * `TLS_CertValidator` → abstract validator base class
 
 Then `NetCom` and the other TLS objects:
@@ -665,14 +665,16 @@ Every application that builds a cert provider must therefore link **both** libra
 
 == TLS_Connection_Config
 
-The `TLS_Connection_Config` class is an immutable configuration container that bundles all
-TLS settings a connection needs for the handshake. It solves the problem of a scattered and
-badly timed TLS configuration.
+The `TLS_Connection_Config` class is a configuration container that bundles all TLS settings a
+connection needs for the handshake. It solves the problem of a scattered and badly timed TLS
+configuration.
 
 === Design Principles
 
 * **Read-only for the connection**: the connection reads the config but does not change it
 * **Can be shared**: one config can be shared by several connections
+* **Thread safe**: the application may call the setters while worker threads read the config
+  (see <<config-threads>>)
 * **Owned strings**: `pTargetName` and `pCipherSuites` are copied (heap-owned)
 * **Referenced objects**: validator/providers are references (not owned, lifetime external)
 
@@ -718,6 +720,29 @@ badly timed TLS configuration.
 NOTE: `TLS_Context.ApplyConfig` always transfers `dAllowedProtocols`, `bVerifyServerName` and
 `bMutualAuth` (default values too), the target name, validator, providers and cipher suites
 only when they are set in the config.
+
+[[config-threads]]
+=== Thread Safety
+
+An `SRWLOCK` (field `SRWLock`, Windows Vista and later) protects all fields. It needs neither a
+handle nor a release, so an application can create many configs.
+
+* Every setter locks exclusively. `SetTargetName` and `SetCipherSuites` create the new copy
+  before locking and free the previous one only after unlocking, when no reader can use it any
+  more.
+* `LockRead` / `UnlockRead` lock shared: readers do not block each other, setters wait.
+  `TLS_SChannelContext.ApplyConfig` reads all fields under this lock and copies the target name
+  and the cipher suites into the context, so a connection never sees half a change.
+* There are no getters for `pTargetName` and `pCipherSuites` (`GetTargetName` and
+  `GetCipherSuites` are gone since C.2.3): a pointer handed out could be freed by a setter of
+  another thread. Own code reads these fields only between `LockRead` and `UnlockRead` and copies
+  what it needs.
+* The other getters return one value each and need no lock. To read several values that belong
+  together, read the fields under `LockRead`.
+* The lock is not recursive: between `LockRead` and `UnlockRead` the same thread must call
+  neither `LockRead` nor a setter of the same config, it would wait for itself.
+* A change applies to the connections whose `ApplyConfig` runs afterwards. Existing connections
+  keep their copies and references.
 
 === OnConfigureTLS Event
 
@@ -783,7 +808,8 @@ AcceptEx completion → OnAccepted
   `ApplyConfig`: server credentials are created only when the ClientHello arrives, client
   credentials are recreated on `SEC_I_INCOMPLETE_CREDENTIALS`. They must outlive *all*
   connections that used them. Therefore destroy the config together with them only in
-  `Protocol.Done`.
+  `Protocol.Done`. This also applies to an object that a setter replaced later.
+* The config itself must live as long as connections are still set up (`ApplyConfig`).
 
 == Server-side SNI (Multi-vhost) – Implemented
 

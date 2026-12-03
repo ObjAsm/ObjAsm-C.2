@@ -814,6 +814,11 @@ ConnectionsDisconnect -------+
   kopiert nur Target-Name und Cipher-Suites). Die Config zusammen mit ihnen erst in
   `Protocol.Done` zerstören.
 
+| Config während des Betriebs ändern
+| Erlaubt: Die Setter sind thread-sicher (SRWLOCK) und wirken auf die danach aufgebauten
+  Verbindungen. Ein ersetzter Validator oder Provider muss weiterleben, bis keine Verbindung ihn
+  mehr verwendet.
+
 | Server findet Zertifikat nicht (`TLS_SERVER_CERT_NOT_PROVIDED`)
 | Store/Scope prüfen (`TLS_DefaultServerCertProvider`: LocalMachine\MY), Suchkriterium,
   privater Schlüssel vorhanden und für das Dienstkonto lesbar.

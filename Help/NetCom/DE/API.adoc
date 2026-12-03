@@ -428,6 +428,13 @@ New TLS_Connection_Config
 .endif
 ----
 
+Die Config ist thread-sicher: Die Setter dürfen auch später aus einem Anwendungs-Thread
+aufgerufen werden, während Verbindungen laufen. Eine Änderung gilt für die danach aufgebauten
+Verbindungen. Ein ersetzter Validator oder Provider muss weiterleben, bis keine Verbindung ihn
+mehr verwendet. Target-Name und Cipher-Suites gibt die Config nicht über Getter heraus; eigener
+Code liest sie zwischen `LockRead` und `UnlockRead` (siehe `TLS-Architecture.adoc`, Abschnitt
+„Thread-Sicherheit“).
+
 === Zertifikatsprüfung
 
 Die Prüfung ist *fail closed*: Die Session wird nur nutzbar, wenn das Peer-Zertifikat
@@ -625,7 +632,8 @@ TLS-Verbindung, deren Peer nie auf close_notify antwortet, schließt der `NetCom
 | Kein Standard-Validator -> jeder Handshake endet mit `TLS_CERTIFICATE_INVALID`.
 
 | Geteilte `TLS_Connection_Config` zu früh zerstören
-| Der TLS-Context referenziert Cipher-Suites, Validator und Provider weiterhin.
+| Der TLS-Context referenziert Validator und Provider weiterhin, und neue Verbindungen lesen die
+  Config in `ApplyConfig`.
 
 | Erwarten, dass Daten bei TLS schon in `OnConnected` gesendet werden
 | Sie werden bis zum Abschluss des Handshakes (`OnHandshakeComplete`) zurückgehalten.

@@ -619,7 +619,7 @@ oder nach `NetCom` stehen, jeweils nach ihren Vorfahren. Die Beispielprogramme l
 Basisobjekte gemeinsam vor `NetCom`:
 
 * `TLS_Context` → Abstrakte TLS-Basisklasse (vor `NetCom`)
-* `TLS_Connection_Config` → Immutable TLS-Konfigurationscontainer (nach `TLS_Context`)
+* `TLS_Connection_Config` → Thread-sicherer TLS-Konfigurationscontainer (nach `TLS_Context`)
 * `TLS_CertValidator` → Abstrakte Validator-Basisklasse
 
 Danach `NetCom` und die übrigen TLS-Objekte:
@@ -666,14 +666,16 @@ Jede Anwendung die einen Cert-Provider baut, muss daher **beide** Libraries link
 
 == TLS_Connection_Config
 
-Die `TLS_Connection_Config`-Klasse ist ein immutabler Konfigurationscontainer, der alle
-TLS-Einstellungen bündelt die eine Connection für den Handshake benötigt. Sie löst das
+Die `TLS_Connection_Config`-Klasse ist ein Konfigurationscontainer, der alle
+TLS-Einstellungen bündelt, die eine Connection für den Handshake benötigt. Sie löst das
 Problem der verstreuten und zeitlich unsauberen TLS-Konfiguration.
 
 === Design-Prinzipien
 
 * **Read-Only für die Connection**: Die Connection liest die Config, ändert sie aber nicht
 * **Shared möglich**: Eine Config kann über mehrere Connections geteilt werden
+* **Thread-sicher**: Die Anwendung darf die Setter auch aufrufen, während Worker-Threads die
+  Config lesen (siehe <<config-threads>>)
 * **Owned Strings**: `pTargetName` und `pCipherSuites` werden kopiert (Heap-owned)
 * **Referenced Objects**: Validator/Provider sind Referenzen (nicht owned, Lifetime extern)
 
@@ -719,6 +721,30 @@ Problem der verstreuten und zeitlich unsauberen TLS-Konfiguration.
 NOTE: `TLS_Context.ApplyConfig` überträgt `dAllowedProtocols`, `bVerifyServerName` und `bMutualAuth`
 immer (auch Default-Werte), Target-Name, Validator, Provider und Cipher-Suites nur, wenn sie
 in der Config gesetzt sind.
+
+[[config-threads]]
+=== Thread-Sicherheit
+
+Ein `SRWLOCK` (Feld `SRWLock`, ab Windows Vista) schützt alle Felder. Er braucht weder Handle
+noch Freigabe; eine Anwendung kann also viele Configs anlegen.
+
+* Jeder Setter sperrt exklusiv. `SetTargetName` und `SetCipherSuites` legen die neue Kopie vor
+  dem Sperren an und geben die alte erst nach dem Entsperren frei, wenn kein Leser sie mehr
+  verwenden kann.
+* `LockRead` / `UnlockRead` sperren geteilt: Leser blockieren sich nicht gegenseitig, Setter
+  warten. `TLS_SChannelContext.ApplyConfig` liest alle Felder unter diesem Lock und kopiert
+  Target-Name und Cipher-Suites in den Kontext; eine Verbindung sieht also nie eine halbe
+  Änderung.
+* Für `pTargetName` und `pCipherSuites` gibt es keine Getter (`GetTargetName` und
+  `GetCipherSuites` entfallen seit C.2.3): Ein ausgegebener Zeiger könnte von einem Setter eines
+  anderen Threads freigegeben werden. Eigener Code liest diese Felder nur zwischen `LockRead` und
+  `UnlockRead` und kopiert, was er braucht.
+* Die übrigen Getter liefern je einen Wert und brauchen keinen Lock. Wer mehrere Werte
+  zusammenpassend lesen will, liest die Felder unter `LockRead`.
+* Der Lock ist nicht rekursiv: Zwischen `LockRead` und `UnlockRead` darf derselbe Thread weder
+  `LockRead` noch einen Setter derselben Config aufrufen, er würde auf sich selbst warten.
+* Eine Änderung gilt für die Verbindungen, deren `ApplyConfig` danach läuft. Bestehende
+  Verbindungen behalten ihre Kopien und Referenzen.
 
 === OnConfigureTLS Event
 
@@ -782,7 +808,8 @@ AcceptEx Completion → OnAccepted
   noch verwendet: Server-Credentials entstehen erst beim Eintreffen des ClientHello,
   Client-Credentials werden bei `SEC_I_INCOMPLETE_CREDENTIALS` neu erzeugt. Sie müssen *alle*
   Connections überleben, die sie verwendet haben. Daher die Config zusammen mit ihnen erst in
-  `Protocol.Done` zerstören.
+  `Protocol.Done` zerstören. Das gilt auch für ein Objekt, das ein Setter später ersetzt hat.
+* Die Config selbst muss leben, solange noch Verbindungen aufgebaut werden (`ApplyConfig`).
 
 == Server-seitiges SNI (Multi-vhost) – Implementiert
 

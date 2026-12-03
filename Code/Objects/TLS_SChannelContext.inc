@@ -1,13 +1,19 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.10
+; Version:    C.2.11
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.11
+;               - ApplyConfig reads the config under its shared lock (TLS_Connection_Config
+;                 C.2.3, LockRead/UnlockRead) and accesses the fields directly; the getters for
+;                 the target name and the cipher suites were removed.
+;               - TranslateError returns CHR strings (ANSI or WIDE, like the build); before,
+;                 they were always ANSI.
 ;             Version C.2.10
 ;               - A ClientHello that AcceptSecurityContext rejects (e.g. SEC_E_ALGORITHM_MISMATCH,
 ;                 no common protocol or cipher suite) is answered with a fatal alert in clear
@@ -729,6 +735,9 @@ MethodEnd
 ;             certificate providers are referenced: they must outlive the context, because the
 ;             credentials may be acquired later (server: on the ClientHello, client: on a
 ;             certificate request).
+;             The config is read under its shared lock (LockRead): the context gets one
+;             consistent state, and a setter of another thread cannot free the target name or
+;             the cipher suite array while they are copied. The owned fields have no getter.
 
 Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
   local pAlgs:POINTER, dCount:DWORD
@@ -739,47 +748,50 @@ Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
     ExitMethod
   .endif
 
-  ; TargetName (SNI)
-  OCall xbx::TLS_Connection_Config.GetTargetName
+  OCall xbx::TLS_Connection_Config.LockRead
+
+  ; TargetName (SNI), copied by SetTargetName
+  mov xax, [xbx].$Obj(TLS_Connection_Config).pTargetName
   .if xax != NULL
     OCall xsi.SetTargetName, xax
   .endif
 
   ; Allowed Protocols
-  OCall xbx::TLS_Connection_Config.GetAllowedProtocols
-  OCall xsi.SetAllowedProtocols, eax
+  OCall xsi.SetAllowedProtocols, [xbx].$Obj(TLS_Connection_Config).dAllowedProtocols
 
   ; CertValidator
-  OCall xbx::TLS_Connection_Config.GetCertValidator
+  mov xax, [xbx].$Obj(TLS_Connection_Config).pCertValidator
   .if xax != NULL
     OCall xsi.SetCertValidator, xax
   .endif
 
   ; ServerCertProvider
-  OCall xbx::TLS_Connection_Config.GetServerCertProvider
+  mov xax, [xbx].$Obj(TLS_Connection_Config).pServerCertProvider
   .if xax != NULL
     OCall xsi.SetServerCertProvider, xax
   .endif
 
   ; ClientCertProvider
-  OCall xbx::TLS_Connection_Config.GetClientCertProvider
+  mov xax, [xbx].$Obj(TLS_Connection_Config).pClientCertProvider
   .if xax != NULL
     OCall xsi.SetClientCertProvider, xax
   .endif
 
-  ; Cipher Suites (NULL with dCount != 0: restriction not available, the handshake fails)
-  OCall xbx::TLS_Connection_Config.GetCipherSuites, addr pAlgs, addr dCount
+  ; Cipher Suites, copied by SetAllowedCipherSuites (NULL with dCount != 0: restriction not
+  ; available, the handshake fails)
+  m2m pAlgs, [xbx].$Obj(TLS_Connection_Config).pCipherSuites, xax
+  m2m dCount, [xbx].$Obj(TLS_Connection_Config).dCipherSuiteCount, eax
   .if pAlgs != NULL || dCount != 0
     OCall xsi.SetAllowedCipherSuites, pAlgs, dCount
   .endif
 
   ; VerifyServerName flag
-  OCall xbx::TLS_Connection_Config.GetVerifyServerName
-  OCall xsi.SetVerifyServerName, eax
+  OCall xsi.SetVerifyServerName, [xbx].$Obj(TLS_Connection_Config).bVerifyServerName
 
   ; Mutual authentication flag (server side: request + require a client certificate)
-  OCall xbx::TLS_Connection_Config.GetMutualAuth
-  OCall xsi.SetMutualAuth, eax
+  OCall xsi.SetMutualAuth, [xbx].$Obj(TLS_Connection_Config).bMutualAuth
+
+  OCall xbx::TLS_Connection_Config.UnlockRead
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -2242,14 +2254,12 @@ MethodEnd
 ;    TranslateError - Static error string data
 ; ==================================================================================================
 
-.const
-szTLS_ErrWrongPrincipal   db "Server name does not match the certificate", 0
-szTLS_ErrUntrustedRoot    db "Certificate not trusted", 0
-szTLS_ErrCertExpired      db "Certificate expired", 0
-szTLS_ErrAlgoMismatch     db "No common cipher suite found", 0
-szTLS_ErrInsufficientMem  db "Insufficient memory for the SSPI operation", 0
-szTLS_ErrUnknown          db "Unknown SSPI error", 0
-.code
+CStr szTLS_ErrWrongPrincipal,  "Server name does not match the certificate"
+CStr szTLS_ErrUntrustedRoot,   "Certificate not trusted"
+CStr szTLS_ErrCertExpired,     "Certificate expired"
+CStr szTLS_ErrAlgoMismatch,    "No common protocol version or cipher suite"
+CStr szTLS_ErrInsufficientMem, "Insufficient memory for the SSPI operation"
+CStr szTLS_ErrUnknown,         "Unknown SSPI error"
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_SChannelContext.TranslateError
@@ -2257,7 +2267,7 @@ szTLS_ErrUnknown          db "Unknown SSPI error", 0
 ;             Maps well-known SChannel error codes to specific messages. For unknown codes,
 ;             returns a generic "Unknown SSPI error" string.
 ; Arguments:  Arg1: dStatus - The SECURITY_STATUS value to translate.
-; Return:     xax = Pointer to a static null-terminated error string.
+; Return:     xax -> Static zero-terminated CHR string (ANSI or WIDE, like the build).
 ; Notes:      The returned pointer is valid indefinitely (points to .const data).
 ;             The caller does NOT free the returned string.
 

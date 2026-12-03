@@ -811,6 +811,10 @@ ConnectionsDisconnect -------+
   only target name and cipher suites). Destroy the config together with them only in
   `Protocol.Done`.
 
+| Changing the config while running
+| Allowed: the setters are thread safe (SRWLOCK) and apply to the connections set up afterwards.
+  A replaced validator or provider must live until no connection uses it any more.
+
 | Server does not find the certificate (`TLS_SERVER_CERT_NOT_PROVIDED`)
 | Check store/scope (`TLS_DefaultServerCertProvider`: LocalMachine\MY), search criterion,
   private key present and readable for the service account.

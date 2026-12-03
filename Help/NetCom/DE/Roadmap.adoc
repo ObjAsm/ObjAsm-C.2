@@ -34,9 +34,7 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
-| O18 | Geteilte `TLS_Connection_Config` ohne Synchronisierung | Offen | <<o18>>
-| O20 | Zertifikatsauswahl im Store | Offen | <<o20>>
-| O10 | Kleinigkeiten | Offen | <<o10>>
+| O20 | Zertifikatsauswahl im Store, Credentials pro Verbindung | Offen | <<o20>>
 | –   | ALPN | Idee | <<features>>
 | –   | Session Resumption / Credential-Cache | Idee | <<features>>
 | –   | Mehrere Server-Zertifikate per SNI | Idee | <<features>>
@@ -139,34 +137,18 @@ erkannt.
 Vorgesehen: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` über einen Config-Schalter
 (kostet Netzwerkzugriffe beim Handshake).
 
-[[o18]]
-=== O18 – Geteilte `TLS_Connection_Config` ohne Synchronisierung (Offen, niedrig)
-
-Wird eine geteilte Config geändert, während Worker-Threads sie lesen, droht ein Zugriff auf
-freigegebenen Speicher (z. B. gibt `SetTargetName` den alten String frei, während `ApplyConfig` ihn
-liest). Die Testprogramme umgehen das mit Config-Snapshots.
-
-Vorgesehen: die Config nach dem Start als unveränderlich behandeln (dokumentieren oder erzwingen)
-oder mit einem Lock schützen.
-
 [[o20]]
-=== O20 – Zertifikatsauswahl im Store (Offen, niedrig)
+=== O20 – Zertifikatsauswahl im Store, Credentials pro Verbindung (Offen, niedrig)
 
 `CERT_FIND_SUBJECT_STR` ist ein Teilstring-Treffer, der erste Treffer gewinnt, ohne Filter nach
 Gültigkeit oder EKU; die Suche nach Seriennummer ignoriert den Aussteller. Der SNI-Name in
 `GetServerCert` kommt vom Client, ist nicht NUL-terminiert und zeigt in den Reassembly-Buffer.
-Credentials und Store-Lookup bei jedem ClientHello kosten CPU (siehe O10).
+Jede Verbindung erzeugt eigene Credentials (`AcquireCredentialsHandle`), server-seitig mit
+Store-Lookup bei jedem ClientHello; das kostet CPU bei jedem Handshake (früher Teil von O10).
 
 Vorgesehen: Thumbprint bevorzugen, nach `NotAfter` und serverAuth-EKU filtern, den SNI-Vertrag
-dokumentieren, Server-Credentials pro SNI cachen (siehe Proposal Session Resumption,
+dokumentieren, Credentials cachen, server-seitig pro SNI (siehe Proposal Session Resumption,
 Credential-Cache).
-
-[[o10]]
-=== O10 – Kleinigkeiten (Offen)
-
-`TLS_Connection_Config.bValidatorIsSet` ist unbenutzt; `TranslateError` liefert in WIDE-Builds
-ANSI-Strings; Credentials werden pro Verbindung erzeugt (Kosten pro Handshake). Beim nächsten
-Anfassen der Dateien bereinigen.
 
 [[features]]
 == TLS: neue Funktionen (Proposals)
@@ -183,7 +165,7 @@ Anfassen der Dateien bereinigen.
 | Session Resumption und Credential-Cache
 | Idee
 | `Proposals/SessionResumption-Proposal.adoc`. Client-seitig einfach, server-seitig braucht es
-  einen Credential-Cache; der hilft auch bei O10 und O20.
+  einen Credential-Cache; der hilft auch bei O20.
 
 | Mehrere Server-Zertifikate per SNI (`TLS_MultiCertProvider`)
 | Idee
@@ -228,6 +210,10 @@ Zur Einordnung der Proposals:
 * Fataler Alert, wenn der Server den ClientHello ablehnt; `Close, FALSE` schließt mit FIN statt
   RST; Netzwerkfehler im Handshake melden `OnHandshakeFailed` (O46): `TLS-Architecture.adoc`,
   Abschnitt „Handshake-Abschluss und Zertifikatsprüfung“.
+* Thread-sichere `TLS_Connection_Config` (SRWLOCK, `LockRead` / `UnlockRead`; O18):
+  `TLS-Architecture.adoc`, Abschnitt „TLS_Connection_Config“.
+* `TranslateError` im Zeichentyp des Builds, `bValidatorIsSet` entfernt (O10, ohne den Punkt
+  „Credentials pro Verbindung“, der jetzt zu O20 gehört): `CHANGELOG.adoc`.
 
 == Vorgehen bei Änderungen
 

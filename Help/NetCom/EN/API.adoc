@@ -433,6 +433,12 @@ New TLS_Connection_Config
 .endif
 ----
 
+The config is thread safe: the setters may also be called later from an application thread
+while connections are running. A change applies to the connections set up afterwards. A replaced
+validator or provider must live until no connection uses it any more. The config does not hand
+out the target name and the cipher suites through getters; own code reads them between
+`LockRead` and `UnlockRead` (see `TLS-Architecture.adoc`, section "Thread Safety").
+
 === Certificate Validation
 
 Validation is *fail closed*: the session only becomes usable if the peer certificate was
@@ -628,7 +634,8 @@ a supervisor.
 | No default validator -> every handshake ends with `TLS_CERTIFICATE_INVALID`.
 
 | Destroying the shared `TLS_Connection_Config` early
-| The TLS context still references cipher suites, validator and providers.
+| The TLS context still references the validator and the providers, and new connections read
+  the config in `ApplyConfig`.
 
 | Expecting data to leave in `OnConnected` with TLS
 | It is held back until the handshake has completed (`OnHandshakeComplete`).

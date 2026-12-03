@@ -12,6 +12,12 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 
 == Unveröffentlicht
 
+=== Hinzugefügt
+
+* `TLS_Connection_Config.LockRead` / `UnlockRead`: geteilter Lesezugriff auf die Config, während
+  andere Threads ihre Setter aufrufen dürfen (siehe Behoben, O18). Der Lock ist nicht rekursiv.
+  `TLS_Connection_Config.inc` C.2.3.
+
 === Geändert
 
 * Fordert ein Server ein Client-Zertifikat an und hat der Client keins (kein
@@ -39,6 +45,8 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   die Verbindung zurück) wird auch als gescheiterter Handshake gemeldet: `OnHandshakeFailed` mit
   dem WSA-Fehlercode, vor `OnError`, wie ein FIN während des Handshakes (`TLS_TRUNCATED`). Bisher
   kam nur `OnError`. `NetComConnection.inc` C.1.8 (O46).
+* `TLS_SChannelContext.TranslateError` liefert die Fehlertexte im Zeichentyp des Builds (ANSI oder
+  WIDE); bisher auch in WIDE-Builds ANSI-Strings. `TLS_SChannelContext.inc` C.2.11 (O10).
 
 === Behoben
 
@@ -65,6 +73,15 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   NetCom hält in der Regel einen offen. Der RST verwarf Daten, die die Gegenstelle noch nicht
   gelesen hatte, z.B. eine letzte Antwort oder einen TLS-Alert (O45). Jetzt schließt
   `Close, FALSE` zuerst die Senderichtung (FIN). `NetComConnection.inc` C.1.8 (O46).
+* Eine geteilte `TLS_Connection_Config` war nicht thread-sicher: Rief die Anwendung einen Setter
+  auf, während ein Worker-Thread die Config mit `ApplyConfig` las, konnte `ApplyConfig`
+  freigegebenen Speicher lesen (`SetTargetName` und `SetCipherSuites` geben die alte Kopie frei),
+  und zwei gleichzeitige Setter konnten denselben Speicher zweimal freigeben. Jetzt schützt ein
+  SRWLOCK die Config: Setter sperren exklusiv, `ApplyConfig` sperrt geteilt und kopiert alle Werte
+  in einem konsistenten Zustand. Eine Änderung gilt für alle danach aufgebauten Verbindungen.
+  Ein Lasttest mit mehreren Setter- und Leser-Threads fand vorher fehlende und falsche Werte sowie
+  Abstürze (Heap-Corruption, Access Violation), danach keine Fehler. `TLS_Connection_Config.inc`
+  C.2.3, `TLS_SChannelContext.inc` C.2.11 (O18).
 
 * Nutzdaten, die die Gegenstelle während einer TLS-1.2-Renegotiation sendet, gingen ohne Meldung
   verloren: SChannel verwirft sie in ISC/ASC und kann sie auch mit `DecryptMessage` nicht
@@ -78,6 +95,15 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   nicht mit dem eigenen close_notify, sondern mit einer Renegotiation-Aufforderung (Server:
   HelloRequest, Client: ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` wurde in diesem Fall
   übersprungen. `TLS_SChannelContext.inc` C.2.6 (O7).
+
+=== Entfernt
+
+* `TLS_Connection_Config.GetTargetName` und `GetCipherSuites`: Sie gaben Zeiger auf Speicher
+  heraus, den ein Setter eines anderen Threads freigeben kann. Eigener Code liest `pTargetName`
+  bzw. `pCipherSuites` / `dCipherSuiteCount` zwischen `LockRead` und `UnlockRead` und kopiert,
+  was er braucht. `TLS_Connection_Config.inc` C.2.3 (O18).
+* `TLS_Connection_Config.bValidatorIsSet` (wurde gesetzt, aber nie gelesen).
+  `TLS_Connection_Config.inc` C.2.3 (O10).
 
 == 2026-11-30 – NetCom-Überarbeitung und TLS-Schicht
 

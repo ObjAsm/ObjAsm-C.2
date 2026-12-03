@@ -12,6 +12,12 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 
 == Unreleased
 
+=== Added
+
+* `TLS_Connection_Config.LockRead` / `UnlockRead`: shared read access to the config while other
+  threads may call its setters (see Fixed, O18). The lock is not recursive.
+  `TLS_Connection_Config.inc` C.2.3.
+
 === Changed
 
 * When a server requests a client certificate and the client has none (no
@@ -39,6 +45,8 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   is reported as a failed handshake too: `OnHandshakeFailed` with the WSA error code, before
   `OnError`, like a FIN during the handshake (`TLS_TRUNCATED`). Before, only `OnError` was
   called. `NetComConnection.inc` C.1.8 (O46).
+* `TLS_SChannelContext.TranslateError` returns the error texts in the character type of the build
+  (ANSI or WIDE); before, ANSI strings also in WIDE builds. `TLS_SChannelContext.inc` C.2.11 (O10).
 
 === Fixed
 
@@ -65,6 +73,14 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   normally keeps one outstanding. The RST discarded data the peer had not read yet, e.g. a final
   response or a TLS alert (O45). Now `Close, FALSE` shuts the send direction down first (FIN).
   `NetComConnection.inc` C.1.8 (O46).
+* A shared `TLS_Connection_Config` was not thread safe: when the application called a setter
+  while a worker thread read the config in `ApplyConfig`, `ApplyConfig` could read freed memory
+  (`SetTargetName` and `SetCipherSuites` free the previous copy), and two concurrent setters could
+  free the same memory twice. Now an SRWLOCK protects the config: setters lock exclusively,
+  `ApplyConfig` locks shared and copies all values in a consistent state. A change applies to all
+  connections set up afterwards. A load test with several setter and reader threads found missing
+  and wrong values and crashes (heap corruption, access violation) before, no errors after.
+  `TLS_Connection_Config.inc` C.2.3, `TLS_SChannelContext.inc` C.2.11 (O18).
 
 * Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
   SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records
@@ -77,6 +93,15 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   its own close_notify but with a renegotiation request (server: HelloRequest, client:
   ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` was skipped in this case.
   `TLS_SChannelContext.inc` C.2.6 (O7).
+
+=== Removed
+
+* `TLS_Connection_Config.GetTargetName` and `GetCipherSuites`: they handed out pointers to memory
+  that a setter of another thread may free. Own code reads `pTargetName` resp. `pCipherSuites` /
+  `dCipherSuiteCount` between `LockRead` and `UnlockRead` and copies what it needs.
+  `TLS_Connection_Config.inc` C.2.3 (O18).
+* `TLS_Connection_Config.bValidatorIsSet` (set, never read). `TLS_Connection_Config.inc` C.2.3
+  (O10).
 
 == 2026-11-30 – NetCom rework and TLS layer
 
