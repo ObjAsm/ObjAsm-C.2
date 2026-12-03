@@ -35,6 +35,10 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   `TLS_Connection_Config.SetCipherSuites` liefern `TLS_BUFFER_ALLOC_FAILED`, wenn die Kopie nicht
   angelegt werden kann (bisher ohne Rückgabewert). `TLS_Context.inc` C.2.7,
   `TLS_Connection_Config.inc` C.2.2, `TLS_SChannelContext.inc` C.2.9 (O6).
+* Ein Sende- oder Empfangsfehler während des ersten TLS-Handshakes (z.B. setzt die Gegenstelle
+  die Verbindung zurück) wird auch als gescheiterter Handshake gemeldet: `OnHandshakeFailed` mit
+  dem WSA-Fehlercode, vor `OnError`, wie ein FIN während des Handshakes (`TLS_TRUNCATED`). Bisher
+  kam nur `OnError`. `NetComConnection.inc` C.1.8 (O46).
 
 === Behoben
 
@@ -50,6 +54,17 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   endet die Verbindung mit `TLS_DECRYPT_ERROR`. Handshake-Nachrichten über mehrere Records (z.B.
   eine große Zertifikatskette) sind nicht betroffen: SChannel verarbeitet vollständige Records
   einzeln. `TLS_Context.inc` C.2.7, `TLS_SChannelContext.inc` C.2.9 (O4).
+* Lehnte der Server den ClientHello ab (z.B. `SEC_E_ALGORITHM_MISMATCH`: keine gemeinsame
+  Protokollversion oder Cipher-Suite), sendete er keinen Alert, SChannel liefert dort kein
+  Alert-Token. Jetzt sendet der Kontext einen fatalen Alert im Klartext: `protocol_version` (70),
+  wenn der Client nur ältere Protokolle als erlaubt anbietet, sonst `handshake_failure` (40).
+  OpenSSL-Clients melden den Alert, SChannel-Clients `SEC_E_ILLEGAL_MESSAGE` (80090326) in
+  `OnHandshakeFailed`. `TLS_SChannelContext.inc` C.2.10 (O46).
+* `NetComConnection.Close, FALSE` setzte die Verbindung zurück, statt sie geordnet zu schließen:
+  `closesocket` bricht eine TCP-Verbindung ab, solange ein überlappter Empfang aussteht, und
+  NetCom hält in der Regel einen offen. Der RST verwarf Daten, die die Gegenstelle noch nicht
+  gelesen hatte, z.B. eine letzte Antwort oder einen TLS-Alert (O45). Jetzt schließt
+  `Close, FALSE` zuerst die Senderichtung (FIN). `NetComConnection.inc` C.1.8 (O46).
 
 * Nutzdaten, die die Gegenstelle während einer TLS-1.2-Renegotiation sendet, gingen ohne Meldung
   verloren: SChannel verwirft sie in ISC/ASC und kann sie auch mit `DecryptMessage` nicht

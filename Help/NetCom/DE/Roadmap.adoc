@@ -225,6 +225,9 @@ Zur Einordnung der Proposals:
   `TLS-Architecture.adoc`, Abschnitt „Reassembly-Buffer“.
 * Cipher-Suite-Array wird kopiert, eine nicht verfügbare Einschränkung lässt den Handshake
   scheitern (O6): `CHANGELOG.adoc`.
+* Fataler Alert, wenn der Server den ClientHello ablehnt; `Close, FALSE` schließt mit FIN statt
+  RST; Netzwerkfehler im Handshake melden `OnHandshakeFailed` (O46): `TLS-Architecture.adoc`,
+  Abschnitt „Handshake-Abschluss und Zertifikatsprüfung“.
 
 == Vorgehen bei Änderungen
 

@@ -1,6 +1,6 @@
 = NetCom Architecture – IOCP-based Network Subsystem
 :author: ObjAsm
-:revdate: 2026-11-29
+:revdate: 2026-12-03
 :toc:
 
 == Overview
@@ -455,6 +455,7 @@ events of a connection, and their delivery is a precondition for the destruction
 
 [Close] → Close(abortive)                                ; enters the CritSect
   → post DISCONNECTED if not done yet
+  → graceful (FALSE): shutdown(SD_SEND) first           ; FIN, see note below
   → set NCC_CLOSED → closesocket
   → PostQueuedCompletionStatus(CLOSED)
 
@@ -462,6 +463,11 @@ events of a connection, and their delivery is a precondition for the destruction
   → supervisor (or worker without supervisor): TryEnter + ReadyToDestroy?
   → dConnectionId = 0 → FreeRessources → Protocol.Release → Done → Pool.FreeItem
 ----
+
+NOTE: `closesocket` resets a TCP connection (RST) while an overlapped receive is pending, and a
+connection normally has one outstanding. The RST discards data the peer has not read yet, e.g.
+a final response or a TLS alert. Therefore `Close(FALSE)` sends the FIN with
+`shutdown(SD_SEND)` first (since NetComConnection C.1.8, O46).
 
 == Disconnect Flow (Detail)
 

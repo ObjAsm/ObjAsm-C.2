@@ -1,9 +1,16 @@
 ; ==================================================================================================
 ; Title:      NetComConnection.inc
 ; Author:     G. Friedrich
-; Version:    C.1.7
+; Version:    C.1.8
 ; Purpose:    ObjAsm support of NetComConnection objects.
-; Notes:      Version C.1.7, December 2026
+; Notes:      Version C.1.8, December 2026
+;               - Close(FALSE) shuts the send direction down before closesocket: closesocket
+;                 resets the connection while a receive is pending (NetCom keeps one outstanding),
+;                 and the RST discarded data the peer had not read yet, e.g. a TLS alert.
+;               - OnError: the first send or receive error during the initial TLS handshake is
+;                 reported as a failed handshake too (OnHandshakeFailed with the WSA code), like a
+;                 FIN during the handshake.
+;             Version C.1.7, December 2026
 ;               - TLS 1.2 renegotiation: application data that arrives during the renegotiation
 ;                 handshake ends the connection with TLS_RENEGOTIATION_DATA_LOST; SChannel cannot
 ;                 deliver it and discarded it silently before (TLS_Context.ClassifyHandshakeData).
@@ -194,6 +201,8 @@ MethodEnd
 ; Arguments:  Arg1: Abortive flag (TRUE/FALSE).
 ; Return:     Nothing.
 ; Note:       Can be called from any thread while the connection exists (recursive CritSect).
+;             Graceful: queued data that is still in an overlapped send when closesocket runs
+;             may be lost; Disconnect waits for the peer instead.
 
 Method NetComConnection.Close, uses xsi, dAbortive:DWORD
   local Linger:linger
@@ -224,6 +233,14 @@ Method NetComConnection.Close, uses xsi, dAbortive:DWORD
     mov Linger.l_linger, 0                              ; Wait time = 0
     invoke setsockopt, [xsi].hSocket, SOL_SOCKET, SO_LINGER, addr Linger, sizeof Linger
 ;    DbgCheckSockReturn "NetComConnection.Close - ERROR on SetSockOpt SO_LINGER",, addr [xsi].wName
+    ;Graceful: send the FIN first. With a pending receive (NetCom keeps one outstanding),
+    ;closesocket alone resets the connection, and the RST discards the data the peer has not
+    ;read yet (e.g. a final response or a TLS alert).
+    .if dAbortive == FALSE
+      .ifBitClr [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
+        invoke shutdown, [xsi].hSocket, SD_SEND         ; Error ignored (e.g. peer reset)
+      .endif
+    .endif
     BitSet [xsi].dFlags, NCC_CLOSED                    ; Set marker before closesocket!
     invoke closesocket, [xsi].hSocket
     mov [xsi].hSocket, INVALID_SOCKET
@@ -750,6 +767,24 @@ Method NetComConnection.OnError, uses xbx xdi xsi, pIOJob:PIOJOB, dError:DWORD
   .endif
   ; === End TLS Shutdown Guard ===
 
+  ; === TLS: a transport error during the initial handshake fails the handshake ===
+  ; Reported once (first send or receive error), before OnError, like a FIN during the
+  ; handshake (OnReceived). A failed handshake of the TLS context is in TLS_STATE_ERROR already.
+  movzx eax, [xbx].IOJOB.wOperation
+  .if eax == IOJOB_RECV || eax == IOJOB_SEND
+    mov xcx, [xsi].pTLSContext
+    .if xcx != NULL
+      .if [xcx].$Obj(TLS_Context).bHandshakeDone == FALSE
+        .ifBitClr [xsi].dFlags, NCE_SEND or NCE_RECEIVE
+          OCall [xsi].pTLSContext::TLS_Context.GetState
+          .if eax == TLS_STATE_NONE || eax == TLS_STATE_HANDSHAKE
+            OCall [xsi].pProtocol::NetComProtocol.OnHandshakeFailed, xsi, dError
+          .endif
+        .endif
+      .endif
+    .endif
+  .endif
+
   movzx eax, [xbx].IOJOB.wOperation
 ;  DbgDec eax, "NetComConnection.OnError Operation";, addr [xsi].wName
   .if eax == IOJOB_ACCEPT
@@ -873,7 +908,9 @@ Method NetComConnection.OnReceived, uses xbx xdi xsi, pIOJob:PIOJOB
           .if [xcx].$Obj(TLS_Context).bHandshakeDone == FALSE
             OCall [xsi].pTLSContext::TLS_Context.GetState
             .if eax == TLS_STATE_NONE || eax == TLS_STATE_HANDSHAKE
-              OCall [xsi].pProtocol::NetComProtocol.OnHandshakeFailed, xsi, TLS_TRUNCATED
+              .ifBitClr [xsi].dFlags, NCE_SEND or NCE_RECEIVE   ; Not reported by OnError yet
+                OCall [xsi].pProtocol::NetComProtocol.OnHandshakeFailed, xsi, TLS_TRUNCATED
+              .endif
               OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_TRUNCATED
               OCall xsi.QueueDestroy                    ; No application data to keep
               OCall xsi.Close, FALSE

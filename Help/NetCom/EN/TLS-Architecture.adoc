@@ -261,6 +261,17 @@ Further abort paths of the handshake:
 | The peer closes (FIN) during the first handshake
 | `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)`, `OnDisconnected` with `TLS_TRUNCATED`,
   `QueueDestroy` + `Close`
+
+| A send or receive error during the first handshake (e.g. the peer resets)
+| `OnHandshakeFailed` with the WSA code (first error only, since NetComConnection C.1.8, O46),
+  then `OnError` and the protocol command as usual
+
+| ASC rejects the ClientHello (e.g. `SEC_E_ALGORITHM_MISMATCH`: no common protocol, no common
+  cipher suite)
+| SChannel returns no alert token: `SendRejectAlert` sends a fatal alert in clear,
+  `protocol_version` (70) if the client's version is below every allowed protocol, otherwise
+  `handshake_failure` (40) (since C.2.10, O46). Then `OnHandshakeFailed`, `OnError`,
+  `Disconnect(SD_BOTH)` as above.
 |===
 
 `Protocol.Allocate` must fail when the TLS context cannot be created (fail closed): then

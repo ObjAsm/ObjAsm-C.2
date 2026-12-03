@@ -545,7 +545,10 @@ oder die Zertifikatsprüfung fehlschlägt. `dError` ist die ursprüngliche Ursac
 | `dError` | Bedeutung
 
 | `SEC_E_xxx` (z.B. `80090331h`)
-| SSPI-Fehler, z.B. `SEC_E_ALGORITHM_MISMATCH` = keine gemeinsame Protokollversion/Cipher
+| SSPI-Fehler, z.B. `SEC_E_ALGORITHM_MISMATCH` = keine gemeinsame Protokollversion/Cipher (der
+  Server beantwortet ihn seit `TLS_SChannelContext` C.2.10 mit einem fatalen Alert),
+  `SEC_E_ILLEGAL_MESSAGE` (`80090326h`) = die Gegenstelle hat einen fatalen Alert gesendet, z.B.
+  ein Server hat unseren ClientHello abgelehnt
 
 | `CERT_E_xxx` (z.B. `800B010Fh`, `800B0109h`)
 | Validator: Name passt nicht, nicht vertrauenswürdige Root, abgelaufen, falsche Verwendung
@@ -572,10 +575,15 @@ Handshake mit dessen Alert (gegen OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 | `TLS_TRUNCATED` (111111143)
 | Peer hat die Verbindung während des Handshakes geschlossen (FIN), z.B. ein Port-Scan oder ein
   Health-Check, der nur verbindet und wieder trennt
+
+| WSA-Codes (z.B. 10054)
+| Sende- oder Empfangsfehler während des Handshakes, z.B. hat der Peer die Verbindung
+  zurückgesetzt (seit `NetComConnection` C.1.8; bisher nur `OnError`)
 |===
 
 Kann der Handshake gar nicht erst gestartet werden, erhalten `OnHandshakeFailed` und `OnError`
-denselben `TLS_xxx`-Code. Das gilt auch für `TLS_HANDSHAKE_TIMEOUT` und `TLS_TRUNCATED`.
+denselben `TLS_xxx`-Code. Das gilt auch für `TLS_HANDSHAKE_TIMEOUT`, `TLS_TRUNCATED` und die
+WSA-Codes.
 
 NOTE: Die Werte der `TLS_xxx`- und `NCCN_xxx`-Codes entstehen per `AddErrMsg` fortlaufend
 (`TLS_Context.inc`, `NetCom.inc`). Werden dort Einträge eingefügt, verschieben sie sich.

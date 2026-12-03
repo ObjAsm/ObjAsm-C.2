@@ -258,6 +258,17 @@ Weitere Abbruchpfade des Handshakes:
 | Peer schließt (FIN) während des ersten Handshakes
 | `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)`, `OnDisconnected` mit `TLS_TRUNCATED`,
   `QueueDestroy` + `Close`
+
+| Sende- oder Empfangsfehler während des ersten Handshakes (z.B. Reset durch den Peer)
+| `OnHandshakeFailed` mit dem WSA-Code (nur beim ersten Fehler, seit NetComConnection C.1.8,
+  O46), danach `OnError` und das Protokollkommando wie gewohnt
+
+| ASC lehnt den ClientHello ab (z.B. `SEC_E_ALGORITHM_MISMATCH`: kein gemeinsames Protokoll,
+  keine gemeinsame Cipher-Suite)
+| SChannel liefert kein Alert-Token: `SendRejectAlert` sendet einen fatalen Alert im Klartext,
+  `protocol_version` (70), wenn die Version des Clients unter allen erlaubten Protokollen liegt,
+  sonst `handshake_failure` (40) (seit C.2.10, O46). Danach wie oben `OnHandshakeFailed`,
+  `OnError`, `Disconnect(SD_BOTH)`.
 |===
 
 `Protocol.Allocate` muss scheitern, wenn der TLS-Context nicht angelegt werden kann (fail

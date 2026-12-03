@@ -1,13 +1,18 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.9
+; Version:    C.2.10
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.10
+;               - A ClientHello that AcceptSecurityContext rejects (e.g. SEC_E_ALGORITHM_MISMATCH,
+;                 no common protocol or cipher suite) is answered with a fatal alert in clear
+;                 (SendRejectAlert: protocol_version or handshake_failure). SChannel returns no
+;                 alert token there, the peer saw only the closed connection.
 ;             Version C.2.9
 ;               - The cipher suite array is a copy of the context (TLS_Context C.2.7), the config
 ;                 no longer has to keep it. A restriction that is not available (allocation
@@ -329,6 +334,34 @@ endif
 ifndef TLS1_ALERT_ACCESS_DENIED
   TLS1_ALERT_ACCESS_DENIED        equ   49
 endif
+ifndef TLS1_ALERT_PROTOCOL_VERSION
+  TLS1_ALERT_PROTOCOL_VERSION     equ   70
+endif
+
+; Older protocols in the SP_PROT_xxx mask (SendRejectAlert: lowest allowed version)
+ifndef SP_PROT_SSL3_CLIENT
+  SP_PROT_SSL3_CLIENT         equ   00000020h
+endif
+ifndef SP_PROT_SSL3_SERVER
+  SP_PROT_SSL3_SERVER         equ   00000010h
+endif
+ifndef SP_PROT_TLS1_0_CLIENT
+  SP_PROT_TLS1_0_CLIENT       equ   00000080h
+endif
+ifndef SP_PROT_TLS1_0_SERVER
+  SP_PROT_TLS1_0_SERVER       equ   00000040h
+endif
+ifndef SP_PROT_TLS1_1_CLIENT
+  SP_PROT_TLS1_1_CLIENT       equ   00000200h
+endif
+ifndef SP_PROT_TLS1_1_SERVER
+  SP_PROT_TLS1_1_SERVER       equ   00000100h
+endif
+
+; TLS record layer (RFC 5246, 6.2.1)
+TLS_RECORD_ALERT            equ   21
+TLS_RECORD_HANDSHAKE        equ   22
+TLS_HANDSHAKE_CLIENT_HELLO  equ   1
 ifndef CERT_E_UNTRUSTEDROOT
   CERT_E_UNTRUSTEDROOT        equ   800B0109h
 endif
@@ -447,6 +480,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    ValidatePeer                        ; -> eax = OBJ_OK / TLS_CERTIFICATE_INVALID
   StaticMethod    GenerateControlToken, POINTER, DWORD, POINTER ; pToken, dTokenSize, -> SecBuffer
   StaticMethod    SendValidationAlert                 ; Fatal alert after ValidatePeer failed
+  StaticMethod    SendRejectAlert,    POINTER, DWORD  ; pClientHello, dDataSize (alert in clear)
 
   ; SSPI-Handles
   DefineVariable  hCredential,        CredHandle,     {}
@@ -1602,6 +1636,11 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
 
   .else
     ; Covers protocol version rejection and cipher suite mismatch (SEC_E_ALGORITHM_MISMATCH).
+    ; ASC returns no alert token when it rejects the ClientHello: no token of this handshake
+    ; was sent yet, so the alert goes out in clear.
+    .if (OutBuffer.pvBuffer == NULL || OutBuffer.cbBuffer == 0) && [xsi].bContextValid == FALSE
+      OCall xsi.SendRejectAlert, pData, dDataSize
+    .endif
     OCall xsi.SendToken, addr OutBuffer               ;Alert for the peer, if any
     m2m [xsi].dLastError, dStatus, eax
     jmp @@HandshakeFailed
@@ -1996,6 +2035,69 @@ Method TLS_SChannelContext.SendValidationAlert, uses xsi
     OCall xsi.SendToken, addr OutBuffer
   .else
     OCall xsi.FreeToken, addr OutBuffer
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.SendRejectAlert
+; Purpose:    Sends a fatal alert in clear when AcceptSecurityContext rejected the ClientHello
+;             without an output token (SChannel returns none, e.g. for SEC_E_ALGORITHM_MISMATCH),
+;             so the peer learns why the connection ends. The alert is protocol_version (70) if
+;             the client's version (ClientHello.legacy_version) is below every allowed protocol
+;             up to TLS 1.2, otherwise handshake_failure (40). The record carries the client's
+;             version, at most TLS 1.2 (0303h).
+; Arguments:  Arg1: -> Received data, starting with the ClientHello record.
+;             Arg2: Size of the received data in BYTEs.
+; Return:     Nothing. Errors are ignored, the connection is closed anyway.
+; Note:       Only before any token of the handshake was sent: there are no keys yet.
+
+Method TLS_SChannelContext.SendRejectAlert, uses xsi, pData:POINTER, dDataSize:DWORD
+  local bRecord[8]:BYTE
+
+  SetObject xsi
+  ; Client version: record header (5 BYTEs), handshake header (4 BYTEs), legacy_version
+  mov ecx, 0301h                                        ;Unknown: TLS 1.0
+  .if dDataSize >= 11
+    mov xdx, pData
+    .if BYTE ptr [xdx] == TLS_RECORD_HANDSHAKE && \
+        BYTE ptr [xdx + 5] == TLS_HANDSHAKE_CLIENT_HELLO
+      movzx ecx, BYTE ptr [xdx + 9]
+      shl ecx, 8
+      mov cl, BYTE ptr [xdx + 10]
+    .endif
+  .endif
+
+  ; Lowest allowed version up to TLS 1.2 (0 = TLS 1.3 only or SChannel defaults: not known)
+  mov eax, [xsi].dAllowedProtocols
+  xor edx, edx
+  .if eax & (SP_PROT_SSL3_CLIENT or SP_PROT_SSL3_SERVER)
+    mov edx, 0300h
+  .elseif eax & (SP_PROT_TLS1_0_CLIENT or SP_PROT_TLS1_0_SERVER)
+    mov edx, 0301h
+  .elseif eax & (SP_PROT_TLS1_1_CLIENT or SP_PROT_TLS1_1_SERVER)
+    mov edx, 0302h
+  .elseif eax & (SP_PROT_TLS1_2_CLIENT or SP_PROT_TLS1_2_SERVER)
+    mov edx, 0303h
+  .endif
+  mov eax, TLS1_ALERT_HANDSHAKE_FAILURE
+  .if edx != 0 && ecx < edx
+    mov eax, TLS1_ALERT_PROTOCOL_VERSION
+  .endif
+  .if ecx > 0303h
+    mov ecx, 0303h
+  .endif
+
+  mov bRecord[0], TLS_RECORD_ALERT
+  mov edx, ecx
+  shr edx, 8
+  mov bRecord[1], dl                                    ;Record version
+  mov bRecord[2], cl
+  mov bRecord[3], 0                                     ;Length = 2
+  mov bRecord[4], 2
+  mov bRecord[5], TLS1_ALERT_FATAL
+  mov bRecord[6], al                                    ;Alert number
+  .if [xsi].pConnection != NULL
+    OCall [xsi].pConnection::NetComConnection.QueueSendRaw, addr bRecord, 7
   .endif
 MethodEnd
 

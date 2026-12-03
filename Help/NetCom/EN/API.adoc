@@ -211,14 +211,17 @@ The handshake failed or the peer certificate was rejected. `dError` is the origi
 `TLS_xxx` code (e.g. `TLS_SERVER_CERT_REQUIRED`). Afterwards `OnError` is called with
 `TLS_HANDSHAKE_FAILED` or `TLS_CERTIFICATE_INVALID` and the connection is disconnected.
 Log `dError` - it is the only place where the precise reason is visible.
-When the context rejected the peer's certificate, it has sent a fatal alert to the peer: do not
-close abortively here (`Close, TRUE`), the RST discards the alert; `QueueDestroy` +
-`Close, FALSE` frees the connection at once as well.
+When the context rejected the peer's certificate or (server) the ClientHello, it has sent a
+fatal alert to the peer: do not close abortively here (`Close, TRUE`), the RST discards the
+alert; `QueueDestroy` + `Close, FALSE` frees the connection at once as well.
 If the handshake cannot even be started (e.g. `AcquireCredentialsHandle` fails in
 `StartClientHandshake`), both callbacks receive the same `TLS_xxx` code
 (e.g. `TLS_CREDENTIAL_ERROR`). The same applies to `TLS_HANDSHAKE_TIMEOUT` (handshake not
 complete after `dHandshakeTimeout` = 15 s, supervisor) and `TLS_TRUNCATED` (the peer closed the
 connection during the handshake); the connection is then aborted.
+A send or receive error during the first handshake (e.g. the peer resets the connection) is
+reported with the WSA error code (e.g. 10054); `OnError` follows with the same code, and its
+protocol command applies (since NetComConnection C.1.8).
 
 === IsDataComplete?(pConnection, pIOJob)
 
@@ -594,7 +597,9 @@ OCall pConnection::NetComConnection.QueueDestroy          ; Destroy when all IO 
 ----
 
 `Close` closes the socket immediately and sends no TLS close_notify; use it only for an
-abortive termination (`Close, TRUE` = RST) or after the close_notify exchange. A TLS
+abortive termination (`Close, TRUE` = RST) or after the close_notify exchange. `Close, FALSE`
+sends a FIN first (since NetComConnection C.1.8; before, the pending receive turned it into an
+RST); sends that are still pending may be cancelled, `Disconnect` is the graceful end. A TLS
 connection whose peer never answers the close_notify is closed by the `NetComSupervisor`
 after `dTLSShutdownTimeout` - TLS applications should therefore always run the engine with
 a supervisor.

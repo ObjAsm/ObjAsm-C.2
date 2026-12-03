@@ -35,6 +35,10 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   `TLS_Connection_Config.SetCipherSuites` return `TLS_BUFFER_ALLOC_FAILED` if the copy cannot be
   allocated (before: no return value). `TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc`
   C.2.2, `TLS_SChannelContext.inc` C.2.9 (O6).
+* A send or receive error during the initial TLS handshake (e.g. the peer resets the connection)
+  is reported as a failed handshake too: `OnHandshakeFailed` with the WSA error code, before
+  `OnError`, like a FIN during the handshake (`TLS_TRUNCATED`). Before, only `OnError` was
+  called. `NetComConnection.inc` C.1.8 (O46).
 
 === Fixed
 
@@ -50,6 +54,17 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   `TLS_DECRYPT_ERROR`. Handshake messages that span several records (e.g. a large certificate
   chain) are not affected: SChannel consumes complete records one by one.
   `TLS_Context.inc` C.2.7, `TLS_SChannelContext.inc` C.2.9 (O4).
+* A server that rejected the ClientHello (e.g. `SEC_E_ALGORITHM_MISMATCH`: no common protocol
+  version or cipher suite) sent no alert, SChannel returns no alert token there. Now the context
+  sends a fatal alert in clear: `protocol_version` (70) if the client offers only protocols older
+  than allowed, otherwise `handshake_failure` (40). OpenSSL clients report the alert, SChannel
+  clients `SEC_E_ILLEGAL_MESSAGE` (80090326) in `OnHandshakeFailed`. `TLS_SChannelContext.inc`
+  C.2.10 (O46).
+* `NetComConnection.Close, FALSE` reset the connection instead of closing it gracefully:
+  `closesocket` aborts a TCP connection while an overlapped receive is pending, and NetCom
+  normally keeps one outstanding. The RST discarded data the peer had not read yet, e.g. a final
+  response or a TLS alert (O45). Now `Close, FALSE` shuts the send direction down first (FIN).
+  `NetComConnection.inc` C.1.8 (O46).
 
 * Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
   SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records

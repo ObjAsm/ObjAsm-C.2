@@ -544,7 +544,9 @@ and therefore usually more precise than the code in `OnError`:
 | `dError` | Meaning
 
 | `SEC_E_xxx` (e.g. `80090331h`)
-| SSPI error, e.g. `SEC_E_ALGORITHM_MISMATCH` = no common protocol version/cipher
+| SSPI error, e.g. `SEC_E_ALGORITHM_MISMATCH` = no common protocol version/cipher (the server
+  answers it with a fatal alert since `TLS_SChannelContext` C.2.10), `SEC_E_ILLEGAL_MESSAGE`
+  (`80090326h`) = the peer sent a fatal alert, e.g. a server rejected our ClientHello
 
 | `CERT_E_xxx` (e.g. `800B010Fh`, `800B0109h`)
 | Validator: name does not match, untrusted root, expired, wrong usage
@@ -571,10 +573,14 @@ with its alert (against OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 | `TLS_TRUNCATED` (111111143)
 | The peer closed the connection during the handshake (FIN), e.g. a port scan or a health
   check that only connects and disconnects again
+
+| WSA codes (e.g. 10054)
+| Send or receive error during the handshake, e.g. the peer reset the connection (since
+  `NetComConnection` C.1.8; before, only `OnError`)
 |===
 
 If the handshake cannot even be started, `OnHandshakeFailed` and `OnError` get the same
-`TLS_xxx` code. This also applies to `TLS_HANDSHAKE_TIMEOUT` and `TLS_TRUNCATED`.
+`TLS_xxx` code. This also applies to `TLS_HANDSHAKE_TIMEOUT`, `TLS_TRUNCATED` and the WSA codes.
 
 NOTE: The values of the `TLS_xxx` and `NCCN_xxx` codes are assigned consecutively by
 `AddErrMsg` (`TLS_Context.inc`, `NetCom.inc`). If entries are inserted there, they shift.

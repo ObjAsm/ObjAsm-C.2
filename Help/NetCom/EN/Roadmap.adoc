@@ -222,6 +222,9 @@ For classifying the proposals:
   timeout (O4): `TLS-Architecture.adoc`, section "Reassembly Buffer".
 * The cipher suite array is copied, a restriction that is not available makes the handshake fail
   (O6): `CHANGELOG.adoc`.
+* Fatal alert when the server rejects the ClientHello; `Close, FALSE` closes with a FIN instead
+  of an RST; transport errors during the handshake report `OnHandshakeFailed` (O46):
+  `TLS-Architecture.adoc`, section "Handshake Completion and Certificate Validation".
 
 == How to make changes
 

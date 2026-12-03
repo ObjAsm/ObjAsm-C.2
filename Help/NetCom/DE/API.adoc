@@ -213,14 +213,17 @@ Zertifikats-HRESULT (`CERT_E_xxx`, z.B. `800B010Fh` = Name passt nicht, `800B010
 nicht vertrauenswürdige Root) oder ein `TLS_xxx`-Code (z.B. `TLS_SERVER_CERT_REQUIRED`).
 Danach wird `OnError` mit `TLS_HANDSHAKE_FAILED` bzw. `TLS_CERTIFICATE_INVALID` aufgerufen und
 die Verbindung getrennt. `dError` protokollieren – nur hier ist die genaue Ursache sichtbar.
-Hat der Kontext das Zertifikat der Gegenstelle abgelehnt, hat er ihr einen fatalen Alert
-geschickt: hier nicht abortiv schließen (`Close, TRUE`), der RST verwirft den Alert;
-`QueueDestroy` + `Close, FALSE` gibt die Verbindung ebenso sofort frei.
+Hat der Kontext das Zertifikat der Gegenstelle oder (Server) den ClientHello abgelehnt, hat er
+ihr einen fatalen Alert geschickt: hier nicht abortiv schließen (`Close, TRUE`), der RST
+verwirft den Alert; `QueueDestroy` + `Close, FALSE` gibt die Verbindung ebenso sofort frei.
 Kann der Handshake gar nicht erst gestartet werden (z.B. `AcquireCredentialsHandle` scheitert
 in `StartClientHandshake`), erhalten beide Callbacks denselben `TLS_xxx`-Code
 (z.B. `TLS_CREDENTIAL_ERROR`). Ebenso bei `TLS_HANDSHAKE_TIMEOUT` (Handshake nach
 `dHandshakeTimeout` = 15 s nicht fertig, Supervisor) und `TLS_TRUNCATED` (Peer hat während des
 Handshakes geschlossen); die Verbindung wird dann abortiv abgebaut.
+Ein Sende- oder Empfangsfehler während des ersten Handshakes (z.B. setzt der Peer die
+Verbindung zurück) wird mit dem WSA-Fehlercode gemeldet (z.B. 10054); danach folgt `OnError` mit
+demselben Code, und dessen Protokollkommando gilt (seit NetComConnection C.1.8).
 
 === IsDataComplete?(pConnection, pIOJob)
 
@@ -591,7 +594,10 @@ OCall pConnection::NetComConnection.QueueDestroy          ; Zerstören, wenn all
 ----
 
 `Close` schließt den Socket sofort und sendet kein TLS close_notify; nur für einen abortiven
-Abbruch verwenden (`Close, TRUE` = RST) oder nach dem close_notify-Austausch. Eine
+Abbruch verwenden (`Close, TRUE` = RST) oder nach dem close_notify-Austausch. `Close, FALSE`
+sendet zuerst ein FIN (seit NetComConnection C.1.8; bisher machte der ausstehende Empfang einen
+RST daraus); noch ausstehende Sendungen können verworfen werden, das geordnete Ende ist
+`Disconnect`. Eine
 TLS-Verbindung, deren Peer nie auf close_notify antwortet, schließt der `NetComSupervisor` nach
 `dTLSShutdownTimeout` – TLS-Anwendungen sollten die Engine daher immer mit Supervisor betreiben.
 

@@ -1,6 +1,6 @@
 = NetCom Architecture – IOCP-basiertes Netzwerk-Subsystem
 :author: ObjAsm
-:revdate: 2026-11-29
+:revdate: 2026-12-03
 :toc:
 
 == Überblick
@@ -457,6 +457,7 @@ Ereignisse einer Connection, und ihre Zustellung ist Voraussetzung für die Zers
 
 [Close] → Close(abortive)                                ; betritt die CritSect
   → DISCONNECTED posten, falls noch nicht geschehen
+  → geordnet (FALSE): zuerst shutdown(SD_SEND)          ; FIN, siehe Hinweis unten
   → NCC_CLOSED setzen → closesocket
   → PostQueuedCompletionStatus(CLOSED)
 
@@ -464,6 +465,11 @@ Ereignisse einer Connection, und ihre Zustellung ist Voraussetzung für die Zers
   → Supervisor (bzw. Worker ohne Supervisor): TryEnter + ReadyToDestroy?
   → dConnectionId = 0 → FreeRessources → Protocol.Release → Done → Pool.FreeItem
 ----
+
+NOTE: `closesocket` setzt eine TCP-Verbindung zurück (RST), solange ein überlappter Empfang
+aussteht, und eine Verbindung hat in der Regel einen offen. Der RST verwirft Daten, die die
+Gegenstelle noch nicht gelesen hat, z.B. eine letzte Antwort oder einen TLS-Alert. Deshalb sendet
+`Close(FALSE)` zuerst mit `shutdown(SD_SEND)` das FIN (seit NetComConnection C.1.8, O46).
 
 == Disconnect-Flow (Detail)
 
