@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-based Receive
 :author: ObjAsm
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 
 == Overview
 
@@ -130,6 +130,20 @@ Allocation:
   (5 header + 16384 fragment + 2048 expansion, RFC 5246) – holds exactly one complete record
 * In `AllocateBuffers` (after the handshake): possibly enlarged to
   cbHeader + cbMaximumMessage + cbTrailer; the content is preserved
+
+One record is enough: SChannel consumes complete records one by one, also a handshake message
+that spans several records (measured with a Certificate message of 24 KB). SChannel has its own
+limit for fragmented handshake messages; a Certificate message of 42 KB ends with
+`SEC_E_ILLEGAL_MESSAGE` on both sides (Microsoft documents the limits as the registry values
+`MessageLimitClient`, `MessageLimitServer`, `MessageLimitServerClientAuth`).
+
+A record whose length field exceeds the buffer (more than TLS allows) never becomes complete:
+ISC/ASC and `DecryptMessage` keep returning `SEC_E_INCOMPLETE_MESSAGE` for it.
+`CheckIncompleteRecord` therefore checks on every `SEC_E_INCOMPLETE_MESSAGE` whether the first
+incomplete record fits into the buffer and the buffer is not full already. If not, the handshake
+ends at once with `OnHandshakeFailed(TLS_RECORD_OVERFLOW)`, resp. the connection with
+`TLS_DECRYPT_ERROR` (`dLastError` = `TLS_RECORD_OVERFLOW`). Before, the connection stalled until
+the handshake or inactivity timeout (O4).
 
 === 4. Deferred EXTRA Shift
 
@@ -752,13 +766,13 @@ AcceptEx completion → OnAccepted
 
 * The `TLS_Connection_Config` is typically created in `Protocol.Init` and destroyed in
   `Protocol.Done`
-* `pTargetName` in the `TLS_Context` is its own copy (via `StrNewA`) – independent of the
-  config lifetime. It is freed in `TLS_SChannelContext.Done` via `StrDispose`.
-* The config must outlive *all* connections that used it. Only the target name is copied; the
-  cipher suite array, the validator and the providers are only referenced by the TLS_Context
-  and still used after `ApplyConfig`: server credentials are created only when the
-  ClientHello arrives, client credentials are recreated on `SEC_I_INCOMPLETE_CREDENTIALS`.
-  Therefore destroy the config only in `Protocol.Done`.
+* `pTargetName` and the cipher suite array in the `TLS_Context` are its own copies –
+  independent of the config lifetime. `TLS_Context.Done` frees them.
+* The validator and the providers are only referenced by the TLS_Context and still used after
+  `ApplyConfig`: server credentials are created only when the ClientHello arrives, client
+  credentials are recreated on `SEC_I_INCOMPLETE_CREDENTIALS`. They must outlive *all*
+  connections that used them. Therefore destroy the config together with them only in
+  `Protocol.Done`.
 
 == Server-side SNI (Multi-vhost) – Implemented
 

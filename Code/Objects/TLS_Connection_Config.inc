@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Connection_Config.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.1
+; Version:    C.2.2
 ; Purpose:    Immutable TLS configuration container for NetCom connections.
 ;             Bundles all TLS settings needed by a connection for the handshake phase.
 ;             Read-Only from the connection's perspective. Can be shared across multiple
@@ -12,6 +12,10 @@
 ;             - NetCom does not use this object: NetComConnection passes the pointer returned by
 ;               NetComProtocol.OnConfigureTLS to TLS_Context.ApplyConfig. Load it after
 ;               TLS_Context and before TLS_SChannelContext (MakeObjects or LoadObjects).
+;             Version C.2.2
+;               - SetCipherSuites returns TLS_BUFFER_ALLOC_FAILED if the copy cannot be
+;                 allocated and keeps the restriction as "not available" (fail closed: the
+;                 handshake fails); before, the restriction was dropped silently.
 ;             Version C.2.1
 ;               - Own library (TLS_Connection_Config.asm), no longer compiled into NetCom.
 ;               - Read by TLS_SChannelContext.ApplyConfig (before: NetComConnection.ApplyTLSConfig).
@@ -52,7 +56,7 @@ Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   DefineVariable  pTargetName,          POINTER,  NULL    ; Heap-copied hostname (owned)
   DefineVariable  dAllowedProtocols,    DWORD,    SP_PROT_TLS1_2 or SP_PROT_TLS1_3
   DefineVariable  pCipherSuites,        POINTER,  NULL    ; Heap-copied ALG_ID array (owned)
-  DefineVariable  dCipherSuiteCount,    DWORD,    0
+  DefineVariable  dCipherSuiteCount,    DWORD,    0       ; != 0 without array: not available
   DefineVariable  pCertValidator,       POINTER,  NULL    ; Reference (not owned)
   DefineVariable  bValidatorIsSet,      BOOL,     FALSE   ; Indicator if Validator is set
   DefineVariable  pClientCertProvider,  POINTER,  NULL    ; Reference (not owned)
@@ -150,28 +154,40 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_Connection_Config.SetCipherSuites
 ; Purpose:    Sets the allowed cipher suite array. The array is COPIED into owned memory.
+;             Fail closed: if the copy cannot be allocated, the config keeps dCount without an
+;             array; ApplyConfig passes this on and the handshake fails (TLS_BUFFER_ALLOC_FAILED)
+;             instead of running without the restriction.
 ; Arguments:  Arg1: -> ALG_ID array (or NULL to clear).
 ;             Arg2: Number of elements.
-; Return:     Nothing.
+; Return:     eax = OBJ_OK on success, TLS_BUFFER_ALLOC_FAILED if the copy failed.
 
-Method TLS_Connection_Config.SetCipherSuites, uses xbx xsi, pAlgIDs:POINTER, dCount:DWORD
+Method TLS_Connection_Config.SetCipherSuites, uses xbx xdi xsi, pAlgIDs:POINTER, dCount:DWORD
   SetObject xsi
-  ; Free previous
+  ; Copy the new array first (pAlgIDs may point to the current one)
+  xor ebx, ebx                                          ;xbx -> copy, NULL = none
+  xor edi, edi                                          ;edi = size of the copy in BYTEs
+  .if pAlgIDs != NULL && dCount != 0
+    mov edi, dCount
+    shl edi, 2                                          ;* sizeof ALG_ID
+    MemAlloc edi
+    mov xbx, xax
+    .if xax != NULL
+      invoke MemClone, xbx, pAlgIDs, edi
+    .endif
+  .endif
+
+  ; Replace the current array
   .if [xsi].pCipherSuites != NULL
     MemFree [xsi].pCipherSuites
-    mov [xsi].pCipherSuites, NULL
-    mov [xsi].dCipherSuiteCount, 0
   .endif
-  ; Copy new
-  .if pAlgIDs != NULL && dCount != 0
-    mov eax, dCount
-    shl eax, 2                                          ; * sizeof(DWORD) = ALG_ID size
-    mov ebx, eax
-    MemAlloc ebx
-    .if xax != NULL
-      mov [xsi].pCipherSuites, xax
-      m2m [xsi].dCipherSuiteCount, dCount, edx
-      invoke MemClone, xax, pAlgIDs, ebx
+  mov [xsi].pCipherSuites, xbx
+  mov [xsi].dCipherSuiteCount, 0
+  mov eax, OBJ_OK
+  .if edi != 0
+    m2m [xsi].dCipherSuiteCount, dCount, eax            ;Without an array: not available
+    mov eax, OBJ_OK
+    .if xbx == NULL
+      mov eax, TLS_BUFFER_ALLOC_FAILED
     .endif
   .endif
 MethodEnd
@@ -257,6 +273,7 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_Connection_Config.GetCipherSuites
 ; Purpose:    Returns the cipher suite array and count.
+;             NULL with a count != 0: the restriction is not available (SetCipherSuites failed).
 ; Arguments:  Arg1: -> POINTER to receive pAlgIDs.
 ;             Arg2: -> DWORD to receive count.
 ; Return:     Nothing (values stored via output pointers).

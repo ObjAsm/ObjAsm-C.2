@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-basiertes Receive
 :author: ObjAsm
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 
 == Überblick
 
@@ -128,6 +128,20 @@ Allokation:
   (5 Header + 16384 Fragment + 2048 Expansion, RFC 5246) – fasst genau einen vollständigen Record
 * In `AllocateBuffers` (nach Handshake): ggf. vergrößert auf
   cbHeader + cbMaximumMessage + cbTrailer; der Inhalt bleibt dabei erhalten
+
+Ein Record genügt: SChannel verarbeitet vollständige Records einzeln, auch eine
+Handshake-Nachricht über mehrere Records (gemessen mit einer Certificate-Nachricht von 24 KB). Für
+fragmentierte Handshake-Nachrichten hat SChannel eine eigene Grenze; eine Certificate-Nachricht
+von 42 KB endet auf beiden Seiten mit `SEC_E_ILLEGAL_MESSAGE` (Microsoft dokumentiert die Grenzen
+als Registry-Werte `MessageLimitClient`, `MessageLimitServer`, `MessageLimitServerClientAuth`).
+
+Ein Record, dessen Längenfeld über den Buffer hinausgeht (mehr, als TLS erlaubt), wird nie
+vollständig: ISC/ASC und `DecryptMessage` melden dafür immer wieder `SEC_E_INCOMPLETE_MESSAGE`.
+`CheckIncompleteRecord` prüft deshalb bei jedem `SEC_E_INCOMPLETE_MESSAGE`, ob der erste
+unvollständige Record in den Buffer passt und der Buffer nicht schon voll ist. Wenn nicht, endet
+der Handshake sofort mit `OnHandshakeFailed(TLS_RECORD_OVERFLOW)` bzw. die Verbindung mit
+`TLS_DECRYPT_ERROR` (`dLastError` = `TLS_RECORD_OVERFLOW`). Bisher hing die Verbindung bis zum
+Handshake- oder Inaktivitäts-Timeout (O4).
 
 === 4. Deferred EXTRA Shift
 
@@ -751,13 +765,13 @@ AcceptEx Completion → OnAccepted
 
 * Die `TLS_Connection_Config` wird typischerweise im `Protocol.Init` erstellt und im
   `Protocol.Done` zerstört
-* `pTargetName` im `TLS_Context` ist eine eigene Kopie (via `StrNewA`) – unabhängig
-  von der Config-Lifetime. Wird in `TLS_SChannelContext.Done` via `StrDispose` freigegeben.
-* Die Config muss *alle* Connections überleben, die sie verwendet haben. Nur der Target-Name
-  wird kopiert; das Cipher-Suite-Array, der Validator und die Provider werden vom TLS_Context
-  nur referenziert und auch nach `ApplyConfig` noch verwendet: Server-Credentials entstehen
-  erst beim Eintreffen des ClientHello, Client-Credentials werden bei
-  `SEC_I_INCOMPLETE_CREDENTIALS` neu erzeugt. Daher die Config erst in `Protocol.Done` zerstören.
+* `pTargetName` und das Cipher-Suite-Array im `TLS_Context` sind eigene Kopien – unabhängig
+  von der Config-Lifetime. `TLS_Context.Done` gibt sie frei.
+* Validator und Provider werden vom TLS_Context nur referenziert und auch nach `ApplyConfig`
+  noch verwendet: Server-Credentials entstehen erst beim Eintreffen des ClientHello,
+  Client-Credentials werden bei `SEC_I_INCOMPLETE_CREDENTIALS` neu erzeugt. Sie müssen *alle*
+  Connections überleben, die sie verwendet haben. Daher die Config zusammen mit ihnen erst in
+  `Protocol.Done` zerstören.
 
 == Server-seitiges SNI (Multi-vhost) – Implementiert
 

@@ -1,6 +1,6 @@
 = TLS NetCom Developer Schema
 :author: ObjAsm
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 :toc:
 
 == Purpose
@@ -501,7 +501,8 @@ MethodEnd
 | Decryption failed
 | `TLS_DECRYPT_ERROR` (111111133)
 | `DecryptMessage` failed (damaged data, replay attack, fatal alert of the peer: `dLastError` =
-  `SEC_E_ILLEGAL_MESSAGE`). The connection is torn down abortively at once.
+  `SEC_E_ILLEGAL_MESSAGE`), or a record larger than the receive buffer arrived (`dLastError` =
+  `TLS_RECORD_OVERFLOW`). The connection is torn down abortively at once.
 
 | Application data during a renegotiation
 | `TLS_RENEGOTIATION_DATA_LOST` (111111145)
@@ -555,6 +556,14 @@ with its alert (against OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 
 | `TLS_SERVER_CERT_REQUIRED` (111111137), `TLS_SERVER_CERT_NOT_PROVIDED` (111111138)
 | Server without provider resp. the provider returns no certificate (with private key)
+
+| `TLS_BUFFER_ALLOC_FAILED` (111111140)
+| Out of memory: a buffer, or the copy of the cipher suite restriction (`SetCipherSuites`), could
+  not be allocated. Without the restriction the handshake does not run (fail closed).
+
+| `TLS_RECORD_OVERFLOW` (111111146)
+| The peer sent a TLS record larger than the receive buffer (more than TLS allows); it could
+  never become complete
 
 | `TLS_HANDSHAKE_TIMEOUT` (111111142)
 | Handshake deadline expired (supervisor)
@@ -619,7 +628,8 @@ NOTE: The values of the `TLS_xxx` and `NCCN_xxx` codes are assigned consecutivel
 
 | `SetCipherSuites`
 | SChannel default
-| Explicit cipher suite list (ALG_ID array)
+| Explicit cipher suite list (ALG_ID array, copied). `TLS_BUFFER_ALLOC_FAILED` if the copy fails;
+  the handshake then fails instead of using all cipher suites.
 |===
 
 === Server Configuration
@@ -649,7 +659,7 @@ NOTE: The values of the `TLS_xxx` and `NCCN_xxx` codes are assigned consecutivel
 
 | `SetCipherSuites`
 | SChannel default
-| Explicit cipher suite list
+| Explicit cipher suite list (copied, see the client configuration)
 |===
 
 == Sequence Diagram: Complete TLS Client Life Cycle
@@ -790,9 +800,10 @@ ConnectionsDisconnect -------+
 | Create a separate TLS_Connection_Config per target (different host name).
   Sharing only works when all connections address the same target.
 
-| Crash / wrong cipher suites after destroying the config
-| The config must outlive all connections (the context references cipher suites, validator
-  and providers). Destroy it only in `Protocol.Done`.
+| Crash after destroying the config
+| Validator and providers must outlive all connections (the context references them; it copies
+  only target name and cipher suites). Destroy the config together with them only in
+  `Protocol.Done`.
 
 | Server does not find the certificate (`TLS_SERVER_CERT_NOT_PROVIDED`)
 | Check store/scope (`TLS_DefaultServerCertProvider`: LocalMachine\MY), search criterion,

@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 
 Notable changes to NetCom and the TLS layer, newest first. Every entry is divided into Added,
 Changed, Fixed and Removed. The versions of the individual objects are in the `Version:` lines of
@@ -29,8 +29,27 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   (`TLS_TRUNCATED`). Applications should not close abortively in `OnHandshakeFailed`
   (`Close, TRUE`), the RST discards the alert; the TLS Test server now closes with
   `Close, FALSE`. `TLS_SChannelContext.inc` C.2.8 (O45).
+* `TLS_Context.SetAllowedCipherSuites` copies the cipher suite array; the config no longer has to
+  keep it for the context. The config still has to outlive the validator and certificate
+  provider references. `TLS_Context.SetAllowedCipherSuites` and
+  `TLS_Connection_Config.SetCipherSuites` return `TLS_BUFFER_ALLOC_FAILED` if the copy cannot be
+  allocated (before: no return value). `TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc`
+  C.2.2, `TLS_SChannelContext.inc` C.2.9 (O6).
 
 === Fixed
+
+* A cipher suite restriction was dropped silently when `TLS_Connection_Config.SetCipherSuites`
+  could not allocate its copy: the handshake then used all SChannel default cipher suites (fail
+  open). Now the restriction is kept as "not available", and the handshake fails with
+  `TLS_BUFFER_ALLOC_FAILED` (`TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc` C.2.2,
+  `TLS_SChannelContext.inc` C.2.9, O6).
+* A TLS record larger than the receive buffer (5 + 16384 + 2048 bytes, more than TLS allows) left
+  the connection stalled: ISC/ASC and `DecryptMessage` keep returning `SEC_E_INCOMPLETE_MESSAGE`
+  for it, until the handshake or inactivity timeout ended the connection. Now the handshake fails
+  at once with `TLS_RECORD_OVERFLOW` (111111146), after the handshake the connection ends with
+  `TLS_DECRYPT_ERROR`. Handshake messages that span several records (e.g. a large certificate
+  chain) are not affected: SChannel consumes complete records one by one.
+  `TLS_Context.inc` C.2.7, `TLS_SChannelContext.inc` C.2.9 (O4).
 
 * Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
   SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records

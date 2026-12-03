@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 
 == Zweck
 
@@ -33,8 +33,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | O37 | Handle-Modell: Verbindungen nur über die ID | Offen | <<o37>>
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
-| O4  | Handshake hängt bei vollem Reassembly-Buffer | Offen | <<o4>>
-| O6  | Cipher-Suite-Array wird nicht kopiert | Offen | <<o6>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
 | O18 | Geteilte `TLS_Connection_Config` ohne Synchronisierung | Offen | <<o18>>
 | O20 | Zertifikatsauswahl im Store | Offen | <<o20>>
@@ -132,26 +130,6 @@ Vorgesehen: Test unter Windows 11 / Server 2022; Umstellung auf `SCH_CREDENTIALS
 (`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). Die Cipher-Einschränkung
 geht dann über `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
 
-[[o4]]
-=== O4 – Handshake hängt bei vollem Reassembly-Buffer (Offen, niedrig)
-
-Ist der Reassembly-Buffer voll und liefert SChannel weiter `SEC_E_INCOMPLETE_MESSAGE`, gibt es
-keinen Fortschritt; `SECBUFFER_MISSING` wird nicht ausgewertet. Heute beendet nur die
-Handshake-Zeitüberschreitung des `NetComSupervisor` die Verbindung.
-
-Vorgesehen: „Buffer voll ohne Fortschritt“ erkennen und den Handshake mit Fehler beenden (oder den
-Buffer vergrößern).
-
-[[o6]]
-=== O6 – Cipher-Suite-Array wird nicht kopiert (Offen, niedrig)
-
-`TLS_Context.SetAllowedCipherSuites` speichert den Zeiger des Aufrufers. Credentials entstehen
-später (Server: beim ClientHello; Client: bei `SEC_I_INCOMPLETE_CREDENTIALS`), deshalb muss die
-Config alle Verbindungen überleben. `TLS_Connection_Config.SetCipherSuites` verwirft die
-Einschränkung still, wenn `MemAlloc` scheitert (fail open).
-
-Vorgesehen: das Array in den Kontext kopieren und den Speicherfehler melden.
-
 [[o8]]
 === O8 – Keine Sperrprüfung (Idee)
 
@@ -243,6 +221,10 @@ Zur Einordnung der Proposals:
   liefern (O42): `TLS-Architecture.adoc`, Abschnitt „Renegotiation“.
 * Fataler Alert bei abgelehnter Zertifikatsprüfung (O45): `TLS-Architecture.adoc`, Abschnitt
   „ValidatePeer“.
+* Zu großer TLS-Record beendet Handshake bzw. Verbindung sofort statt nach einem Timeout (O4):
+  `TLS-Architecture.adoc`, Abschnitt „Reassembly-Buffer“.
+* Cipher-Suite-Array wird kopiert, eine nicht verfügbare Einschränkung lässt den Handshake
+  scheitern (O6): `CHANGELOG.adoc`.
 
 == Vorgehen bei Änderungen
 

@@ -1,13 +1,23 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.8
+; Version:    C.2.9
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.9
+;               - The cipher suite array is a copy of the context (TLS_Context C.2.7), the config
+;                 no longer has to keep it. A restriction that is not available (allocation
+;                 failed) ends the credential acquisition with TLS_BUFFER_ALLOC_FAILED.
+;               - ApplyConfig also passes a cipher suite restriction without an array.
+;               - The target name is freed by TLS_Context.Done.
+;               - A TLS record that does not fit into the reassembly buffer ends the handshake or
+;                 the connection at once with TLS_RECORD_OVERFLOW (CheckIncompleteRecord). Before,
+;                 ISC/ASC/DecryptMessage kept returning SEC_E_INCOMPLETE_MESSAGE and the
+;                 connection stalled until the handshake or inactivity timeout.
 ;             Version C.2.8
 ;               - TLS 1.2 renegotiation: ProcessHandshakeData passes only the handshake records in
 ;                 front of the first application data record to ISC/ASC, which would discard it
@@ -433,6 +443,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    SendToken,          POINTER         ; -> SecBuffer (send + free SSPI token)
   StaticMethod    FreeToken,          POINTER         ; -> SecBuffer (free SSPI token)
   StaticMethod    KeepExtra,          POINTER, POINTER, DWORD ; -> SecBuffer, pData, dDataSize
+  StaticMethod    CheckIncompleteRecord, POINTER, DWORD ; pData, dDataSize -> eax = OBJ_OK / TLS_RECORD_OVERFLOW
   StaticMethod    ValidatePeer                        ; -> eax = OBJ_OK / TLS_CERTIFICATE_INVALID
   StaticMethod    GenerateControlToken, POINTER, DWORD, POINTER ; pToken, dTokenSize, -> SecBuffer
   StaticMethod    SendValidationAlert                 ; Fatal alert after ValidatePeer failed
@@ -542,12 +553,6 @@ MethodEnd
 
 Method TLS_SChannelContext.Done, uses xbx xsi
   SetObject xsi
-
-  ; Free owned TargetName string
-  .if [xsi].pTargetName != NULL
-    invoke StrDispose, [xsi].pTargetName
-    mov [xsi].pTargetName, NULL
-  .endif
 
   ; Free internal buffers
   OCall xsi.FreeBuffers
@@ -686,8 +691,10 @@ MethodEnd
 ;             protocols, the server name check and mutual authentication always.
 ; Arguments:  Arg1: -> TLS_Connection_Config or NULL (keep the current settings).
 ; Return:     Nothing.
-; Note:       The config must outlive the context: the cipher suite array is referenced, not
-;             copied, and the credentials may be acquired later.
+; Note:       Target name and cipher suites are copied into the context. Validator and
+;             certificate providers are referenced: they must outlive the context, because the
+;             credentials may be acquired later (server: on the ClientHello, client: on a
+;             certificate request).
 
 Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
   local pAlgs:POINTER, dCount:DWORD
@@ -726,9 +733,9 @@ Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
     OCall xsi.SetClientCertProvider, xax
   .endif
 
-  ; Cipher Suites
+  ; Cipher Suites (NULL with dCount != 0: restriction not available, the handshake fails)
   OCall xbx::TLS_Connection_Config.GetCipherSuites, addr pAlgs, addr dCount
-  .if pAlgs != NULL
+  .if pAlgs != NULL || dCount != 0
     OCall xsi.SetAllowedCipherSuites, pAlgs, dCount
   .endif
 
@@ -849,7 +856,9 @@ MethodEnd
 ;             Incoming ciphertext is appended to the internal reassembly buffer, then
 ;             DecryptMessage is called. On success (SEC_E_OK), the plaintext pointer is returned
 ;             pointing directly into the reassembly buffer (caller must consume before next call).
-;             On SEC_E_INCOMPLETE_MESSAGE, returns 0 bytes (need more data, not an error).
+;             On SEC_E_INCOMPLETE_MESSAGE, returns 0 bytes (need more data, not an error), unless
+;             the record does not fit into the reassembly buffer (TLS_DECRYPT_ERROR, dLastError =
+;             TLS_RECORD_OVERFLOW, see CheckIncompleteRecord).
 ;             On SEC_I_RENEGOTIATE, transitions to TLS_STATE_HANDSHAKE (not after our own
 ;             close_notify: the state stays TLS_STATE_SHUTDOWN, see below).
 ;             On SEC_I_CONTEXT_EXPIRED (peer close_notify), transitions to TLS_STATE_SHUTDOWN and
@@ -972,6 +981,14 @@ Method TLS_SChannelContext.Decrypt, uses xbx xdi xsi, pCiphertext:POINTER, dSize
     mov POINTER ptr [xbx], NULL
     mov xbx, pdPlaintextSize
     mov DWORD ptr [xbx], 0
+    ; A record that does not fit into the buffer never becomes complete: fatal
+    OCall xsi.CheckIncompleteRecord, [xsi].pReassemblyBuffer, [xsi].dReassemblyUsed
+    .if eax != OBJ_OK
+      mov [xsi].dState, TLS_STATE_ERROR
+      mov [xsi].dLastError, eax
+      mov eax, TLS_DECRYPT_ERROR
+      jmp @@Exit
+    .endif
     mov eax, OBJ_OK
     jmp @@Exit
 
@@ -1112,6 +1129,50 @@ Method TLS_SChannelContext.KeepExtra, uses xbx xsi, pExtraBuf:POINTER, pData:POI
     add xdx, pData
     invoke MemShift, [xsi].pReassemblyBuffer, xdx, [xsi].dReassemblyUsed
   .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.CheckIncompleteRecord
+; Purpose:    Called on SEC_E_INCOMPLETE_MESSAGE: checks whether the buffered data can still become
+;             complete. SChannel consumes complete records one by one, also a handshake message
+;             that spans several records (tested with a 24 KB Certificate message), so only the
+;             first incomplete record has to fit into the reassembly buffer. A record whose length
+;             field exceeds the buffer (TLS maximum: 5 + 16384 + 2048 BYTEs) never becomes
+;             complete: SChannel keeps asking for more data and the connection would stall until
+;             the handshake or inactivity timeout.
+; Arguments:  Arg1: -> Data (start of the reassembly buffer).
+;             Arg2: Data size in BYTEs.
+; Return:     eax = OBJ_OK: wait for more data.
+;                   TLS_RECORD_OVERFLOW: the data can never become complete.
+
+Method TLS_SChannelContext.CheckIncompleteRecord, uses xbx xsi, pData:POINTER, dDataSize:DWORD
+  SetObject xsi
+  mov eax, dDataSize
+  .if eax >= [xsi].dReassemblyCapacity                  ;Full buffer, still incomplete
+    mov eax, TLS_RECORD_OVERFLOW
+    ExitMethod
+  .endif
+  mov xbx, pData
+  xor ecx, ecx                                          ;ecx = offset of the current record
+  .while TRUE
+    mov eax, dDataSize
+    sub eax, ecx
+    .break .if eax < 5                                  ;Incomplete record header
+    movzx edx, BYTE ptr [xbx + xcx + 3]                 ;Record length (big endian)
+    shl edx, 8
+    mov dl, BYTE ptr [xbx + xcx + 4]
+    add edx, 5                                          ;+ record header
+    .if edx > eax                                       ;First incomplete record
+      add edx, ecx                                      ;edx = end offset of this record
+      .if edx > [xsi].dReassemblyCapacity
+        mov eax, TLS_RECORD_OVERFLOW
+        ExitMethod
+      .endif
+      .break
+    .endif
+    add ecx, edx
+  .endw
+  mov eax, OBJ_OK
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -1327,6 +1388,11 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     .if [xsi].pClientCertProvider == NULL
       jmp @@RetryISC
     .endif
+    ; Cipher suite restriction that could not be copied: fail closed (no SChannel defaults)
+    .if [xsi].pAllowedCipherSuites == NULL && [xsi].dCipherSuiteCount != 0
+      mov [xsi].dLastError, TLS_BUFFER_ALLOC_FAILED
+      jmp @@HandshakeFailed
+    .endif
     OCall [xsi].pClientCertProvider::TLS_ClientCertProvider.GetClientCert
     .if xax == NULL
       jmp @@RetryISC
@@ -1381,6 +1447,11 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     ; --- Need more data from server ---
     ; dReassemblyUsed stays unchanged - caller will append more data on next call.
     OCall xsi.FreeToken, addr OutBuffer
+    OCall xsi.CheckIncompleteRecord, pData, dDataSize
+    .if eax != OBJ_OK
+      mov [xsi].dLastError, eax
+      jmp @@HandshakeFailed
+    .endif
     mov eax, OBJ_OK
     jmp @@Exit
 
@@ -1415,7 +1486,13 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
       shl ecx, 8
       mov cl, BYTE ptr [xax + 4]
       add ecx, 5                                        ;+ record header
-      .if ecx <= TLS_MAX_RECORD_SIZE && ecx > dDataSize ;Oversized: let ASC reject it
+      .if ecx > dDataSize
+        ; Oversized record: ASC does not reject it, it waits for the rest (stall)
+        OCall xsi.CheckIncompleteRecord, pData, dDataSize
+        .if eax != OBJ_OK
+          mov [xsi].dLastError, eax
+          jmp @@HandshakeFailed
+        .endif
         mov eax, OBJ_OK
         jmp @@Exit
       .endif
@@ -1515,6 +1592,11 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
 
   .elseif dStatus == SEC_E_INCOMPLETE_MESSAGE
     OCall xsi.FreeToken, addr OutBuffer
+    OCall xsi.CheckIncompleteRecord, pData, dDataSize
+    .if eax != OBJ_OK
+      mov [xsi].dLastError, eax
+      jmp @@HandshakeFailed
+    .endif
     mov eax, OBJ_OK
     jmp @@Exit
 
@@ -1936,7 +2018,7 @@ MethodEnd
 ;             from the configured TLS_ServerCertProvider and uses it for credential creation.
 ; Arguments:  Arg1: dUsage - SECPKG_CRED_OUTBOUND (client) or SECPKG_CRED_INBOUND (server).
 ; Return:     eax = OBJ_OK on success, TLS_SERVER_CERT_REQUIRED / TLS_SERVER_CERT_NOT_PROVIDED /
-;             TLS_CREDENTIAL_ERROR on failure.
+;             TLS_CREDENTIAL_ERROR / TLS_BUFFER_ALLOC_FAILED on failure.
 
 Method TLS_SChannelContext.InitCredentials, uses xbx xsi, dUsage:DWORD, pSNIHostname:POINTER, dSNILen:DWORD
   local SchannelCred:SCHANNEL_CRED
@@ -1945,6 +2027,13 @@ Method TLS_SChannelContext.InitCredentials, uses xbx xsi, dUsage:DWORD, pSNIHost
   local dACHStatus:DWORD
 
   SetObject xsi
+
+  ; Cipher suite restriction that could not be copied: fail closed (no SChannel defaults)
+  .if [xsi].pAllowedCipherSuites == NULL && [xsi].dCipherSuiteCount != 0
+    mov eax, TLS_BUFFER_ALLOC_FAILED
+    mov [xsi].dLastError, eax
+    jmp @@Exit
+  .endif
 
   ; Zero-initialize SCHANNEL_CRED structure
   lea xbx, SchannelCred

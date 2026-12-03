@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 
 Nennenswerte Änderungen an NetCom und der TLS-Schicht, neueste oben. Jeder Eintrag gliedert sich
 in Hinzugefügt, Geändert, Behoben und Entfernt. Die Versionen der einzelnen Objekte stehen in den
@@ -29,8 +29,27 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   nur ein TCP-FIN (`TLS_TRUNCATED`). Anwendungen sollten in `OnHandshakeFailed` nicht abortiv
   schließen (`Close, TRUE`), sonst verwirft der RST den Alert; der TLS-Test-Server schließt jetzt
   mit `Close, FALSE`. `TLS_SChannelContext.inc` C.2.8 (O45).
+* `TLS_Context.SetAllowedCipherSuites` kopiert das Cipher-Suite-Array; die Config muss es für den
+  Kontext nicht mehr bereithalten. Für die Verweise auf Validator und Zertifikats-Provider muss
+  sie weiterhin leben. `TLS_Context.SetAllowedCipherSuites` und
+  `TLS_Connection_Config.SetCipherSuites` liefern `TLS_BUFFER_ALLOC_FAILED`, wenn die Kopie nicht
+  angelegt werden kann (bisher ohne Rückgabewert). `TLS_Context.inc` C.2.7,
+  `TLS_Connection_Config.inc` C.2.2, `TLS_SChannelContext.inc` C.2.9 (O6).
 
 === Behoben
+
+* Eine Cipher-Suite-Einschränkung ging still verloren, wenn `TLS_Connection_Config.SetCipherSuites`
+  ihre Kopie nicht anlegen konnte: Der Handshake lief dann mit allen SChannel-Standard-Cipher-Suites
+  (fail open). Jetzt bleibt die Einschränkung als „nicht verfügbar“ erhalten, und der Handshake
+  scheitert mit `TLS_BUFFER_ALLOC_FAILED` (`TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc`
+  C.2.2, `TLS_SChannelContext.inc` C.2.9, O6).
+* Ein TLS-Record, größer als der Empfangspuffer (5 + 16384 + 2048 Bytes, mehr als TLS erlaubt),
+  ließ die Verbindung hängen: ISC/ASC und `DecryptMessage` melden dafür immer wieder
+  `SEC_E_INCOMPLETE_MESSAGE`, bis der Handshake- oder Inaktivitäts-Timeout die Verbindung beendete.
+  Jetzt scheitert der Handshake sofort mit `TLS_RECORD_OVERFLOW` (111111146), nach dem Handshake
+  endet die Verbindung mit `TLS_DECRYPT_ERROR`. Handshake-Nachrichten über mehrere Records (z.B.
+  eine große Zertifikatskette) sind nicht betroffen: SChannel verarbeitet vollständige Records
+  einzeln. `TLS_Context.inc` C.2.7, `TLS_SChannelContext.inc` C.2.9 (O4).
 
 * Nutzdaten, die die Gegenstelle während einer TLS-1.2-Renegotiation sendet, gingen ohne Meldung
   verloren: SChannel verwirft sie in ISC/ASC und kann sie auch mit `DecryptMessage` nicht

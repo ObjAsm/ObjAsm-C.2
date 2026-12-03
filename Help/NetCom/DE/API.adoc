@@ -2,7 +2,7 @@
 :toc:
 :toclevels: 3
 :sectnums:
-:revdate: 2026-11-29
+:revdate: 2026-12-03
 
 == Überblick
 
@@ -159,11 +159,12 @@ NOTE: Eine geteilte Config funktioniert nur wenn alle Connections dasselbe Ziel
 ansprechen (gleicher Hostname/SNI). Für unterschiedliche Ziele pro Connection
 eine eigene Config erstellen.
 
-IMPORTANT: Die Config muss leben, solange Connections existieren, die sie verwendet haben.
-Der TLS-Context referenziert das Cipher-Suite-Array, den Validator und die Zertifikats-Provider
-(keine Kopien) und kann sie auch nach Handshake-Beginn noch verwenden (Server-Credentials
-entstehen erst beim Eintreffen des ClientHello, Client-Credentials erneut, wenn der Server ein
-Client-Zertifikat anfordert). Die Config daher erst in `Protocol.Done` zerstören.
+IMPORTANT: Validator und Zertifikats-Provider müssen leben, solange Connections existieren,
+die sie verwendet haben. Der TLS-Context referenziert sie (keine Kopien) und kann sie auch nach
+Handshake-Beginn noch verwenden (Server-Credentials entstehen erst beim Eintreffen des
+ClientHello, Client-Credentials erneut, wenn der Server ein Client-Zertifikat anfordert).
+Target-Name und Cipher-Suites kopiert der Context. Die Config daher zusammen mit ihnen erst in
+`Protocol.Done` zerstören.
 
 === Release(pConnection)
 

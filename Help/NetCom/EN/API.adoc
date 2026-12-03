@@ -2,7 +2,7 @@
 :toc:
 :toclevels: 3
 :sectnums:
-:revdate: 2026-11-29
+:revdate: 2026-12-03
 
 == Overview
 
@@ -157,11 +157,12 @@ NOTE: A shared config can be used for multiple connections *only* if they all
 connect to the same target (same hostname/SNI). For different targets, create
 a separate config per connection.
 
-IMPORTANT: The config must stay alive as long as connections that used it exist. The
-TLS context references the cipher suite array, the validator and the certificate providers
-(no copies) and may still use them after the handshake started (server credentials are
-created when the ClientHello arrives, client credentials again when the server requests a
-client certificate). Destroy the config in `Protocol.Done`, not earlier.
+IMPORTANT: The validator and the certificate providers must stay alive as long as
+connections that used them exist. The TLS context references them (no copies) and may still
+use them after the handshake started (server credentials are created when the ClientHello
+arrives, client credentials again when the server requests a client certificate). Target name
+and cipher suites are copied into the context. Destroy the config together with them in
+`Protocol.Done`, not earlier.
 
 === Release(pConnection)
 

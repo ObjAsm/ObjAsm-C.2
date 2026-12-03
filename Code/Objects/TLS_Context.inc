@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Context.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.6
+; Version:    C.2.7
 ; Purpose:    ObjAsm TLS/SSL encryption support for the NetCom framework.
 ;             Defines TLS state constants, search type constants, error codes, and the abstract
 ;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
@@ -9,6 +9,14 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
 ; Notes:      Applications that use TLS load this object before NetCom (MakeObjects or LoadObjects);
 ;             NetCom itself includes only its definition, so NetCom without TLS links no TLS code.
+;             Version C.2.7
+;               - SetAllowedCipherSuites copies the array (before: the caller's pointer was kept).
+;                 If the copy cannot be allocated, it returns TLS_BUFFER_ALLOC_FAILED and keeps
+;                 the restriction as "not available", so the next credential acquisition fails
+;                 instead of running without the restriction.
+;               - New Done: frees the cipher suite array and the target name.
+;               - New error code TLS_RECORD_OVERFLOW: a TLS record that does not fit into the
+;                 reassembly buffer ends the connection at once (before: stall until a timeout).
 ;             Version C.2.6
 ;               - New virtual method ClassifyHandshakeData: detects application data records that
 ;                 arrive during a TLS 1.2 renegotiation (SChannel cannot deliver them); new error
@@ -83,6 +91,7 @@ AddErrMsg TLS_HANDSHAKE_TIMEOUT,          "TLS handshake timeout"
 AddErrMsg TLS_TRUNCATED,                  "TLS connection ended by the peer without close_notify"
 AddErrMsg TLS_SHUTDOWN_FAILED,            "TLS shutdown failed, no close_notify sent"
 AddErrMsg TLS_RENEGOTIATION_DATA_LOST,    "TLS application data received during a renegotiation, it cannot be delivered"
+AddErrMsg TLS_RECORD_OVERFLOW,            "TLS record larger than the receive buffer, it can never be complete"
 
 
 ; ==================================================================================================
@@ -128,6 +137,8 @@ ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (defi
 endif
 
 Object TLS_Context, TLS_ContextID, Primer
+  RedefineMethod    Done
+
   ; --- Abstract methods (must be implemented by derived classes) ---
   VirtualAbstract   Encrypt,              POINTER, DWORD, POINTER, POINTER
                                           ; pPlaintext, dPlaintextSize, ppEncrypted, pdEncryptedSize
@@ -164,8 +175,9 @@ Object TLS_Context, TLS_ContextID, Primer
   DefineVariable    pClientCertProvider,  POINTER,  NULL
   DefineVariable    pServerCertProvider,  POINTER,  NULL
   DefineVariable    dAllowedProtocols,    DWORD,    SP_PROT_TLS1_2 or SP_PROT_TLS1_3
-  DefineVariable    pAllowedCipherSuites, POINTER,  NULL
-  DefineVariable    dCipherSuiteCount,    DWORD,    0
+  DefineVariable    pAllowedCipherSuites, POINTER,  NULL  ;Owned copy of the ALG_ID array
+  DefineVariable    dCipherSuiteCount,    DWORD,    0     ;!= 0 with pAllowedCipherSuites = NULL:
+                                                          ;restriction not available (fail closed)
   DefineVariable    dMaxMessageSize,      DWORD,    0     ;Max plaintext bytes per TLS record (set after handshake)
   DefineVariable    pTargetName,          POINTER,  NULL  ;Server hostname for SNI (ANSI, owned via StrNewA)
   DefineVariable    bVerifyServerName,    DWORD,    TRUE  ;Validate cert CN/SAN against pTargetName
@@ -188,6 +200,27 @@ if IMPLEMENT
 ; ==================================================================================================
 ;    TLS_Context implementation
 ; ==================================================================================================
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Context.Done
+; Purpose:    Frees the memory owned by the base class (cipher suite array, target name).
+;             Derived classes call it last (ACall xsi.Done).
+; Arguments:  None.
+; Return:     Nothing.
+
+Method TLS_Context.Done, uses xsi
+  SetObject xsi
+  .if [xsi].pAllowedCipherSuites != NULL
+    MemFree [xsi].pAllowedCipherSuites
+    mov [xsi].pAllowedCipherSuites, NULL
+  .endif
+  mov [xsi].dCipherSuiteCount, 0
+  .if [xsi].pTargetName != NULL
+    invoke StrDispose, [xsi].pTargetName
+    mov [xsi].pTargetName, NULL
+  .endif
+  ACall xsi.Done
+MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_Context.SetCertValidator
@@ -243,22 +276,49 @@ MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_Context.SetAllowedCipherSuites
-; Purpose:    Sets the allowed cipher suite algorithm ID array.
+; Purpose:    Sets the allowed cipher suite algorithm ID array. The array is COPIED, the caller's
+;             memory is not needed afterwards. dCount = 0 removes the restriction (SChannel
+;             defaults).
+;             Fail closed: if the copy cannot be allocated, or pAlgIDs is NULL with dCount != 0
+;             (TLS_Connection_Config.SetCipherSuites after a failed allocation), the context
+;             keeps dCount without an array. The next credential acquisition then fails with
+;             TLS_BUFFER_ALLOC_FAILED instead of using all cipher suites.
 ;             Returns an error if called while a handshake is in progress.
 ; Arguments:  Arg1: -> ALG_ID array.
 ;             Arg2: Number of elements in the array.
-; Return:     eax = OBJ_OK on success, TLS_CONFIG_DURING_HANDSHAKE if handshake active.
+; Return:     eax = OBJ_OK on success, TLS_CONFIG_DURING_HANDSHAKE if handshake active,
+;                   TLS_BUFFER_ALLOC_FAILED if the restriction is not available.
 
-Method TLS_Context.SetAllowedCipherSuites, uses xsi, pAlgIDs:POINTER, dCount:DWORD
+Method TLS_Context.SetAllowedCipherSuites, uses xbx xdi xsi, pAlgIDs:POINTER, dCount:DWORD
   SetObject xsi
   ; Check configuration protection: reject if handshake is active
   OCall xsi.GetState
   .if eax == TLS_STATE_HANDSHAKE
     mov eax, TLS_CONFIG_DURING_HANDSHAKE
-  .else
-    m2m [xsi].pAllowedCipherSuites, pAlgIDs, xax
-    m2m [xsi].dCipherSuiteCount, dCount, eax
-    mov eax, OBJ_OK
+    ExitMethod
+  .endif
+
+  ; Copy the new array first (pAlgIDs may point to the current one)
+  xor ebx, ebx                                          ;xbx -> copy, NULL = none
+  .if pAlgIDs != NULL && dCount != 0
+    mov edi, dCount
+    shl edi, 2                                          ;* sizeof ALG_ID
+    MemAlloc edi
+    mov xbx, xax
+    .if xax != NULL
+      invoke MemClone, xbx, pAlgIDs, edi
+    .endif
+  .endif
+
+  ; Replace the current array
+  .if [xsi].pAllowedCipherSuites != NULL
+    MemFree [xsi].pAllowedCipherSuites
+  .endif
+  mov [xsi].pAllowedCipherSuites, xbx
+  m2m [xsi].dCipherSuiteCount, dCount, eax
+  mov eax, OBJ_OK
+  .if xbx == NULL && dCount != 0
+    mov eax, TLS_BUFFER_ALLOC_FAILED
   .endif
 MethodEnd
 

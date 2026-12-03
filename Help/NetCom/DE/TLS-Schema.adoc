@@ -1,6 +1,6 @@
 = TLS-NetCom Entwickler-Schema
 :author: ObjAsm
-:revdate: 2026-12-02
+:revdate: 2026-12-03
 :toc:
 
 == Zweck
@@ -501,7 +501,9 @@ MethodEnd
 | Entschlüsselung fehlgeschlagen
 | `TLS_DECRYPT_ERROR` (111111133)
 | `DecryptMessage` fehlgeschlagen (beschädigte Daten, Replay-Angriff, fataler Alert der
-  Gegenstelle: `dLastError` = `SEC_E_ILLEGAL_MESSAGE`). Die Verbindung wird sofort abortiv abgebaut.
+  Gegenstelle: `dLastError` = `SEC_E_ILLEGAL_MESSAGE`), oder ein Record, größer als der
+  Empfangspuffer, ist eingetroffen (`dLastError` = `TLS_RECORD_OVERFLOW`). Die Verbindung wird
+  sofort abortiv abgebaut.
 
 | Nutzdaten während einer Renegotiation
 | `TLS_RENEGOTIATION_DATA_LOST` (111111145)
@@ -555,6 +557,14 @@ Handshake mit dessen Alert (gegen OpenSSL `SEC_E_ILLEGAL_MESSAGE`)
 
 | `TLS_SERVER_CERT_REQUIRED` (111111137), `TLS_SERVER_CERT_NOT_PROVIDED` (111111138)
 | Server ohne Provider bzw. Provider liefert kein Zertifikat (mit privatem Schlüssel)
+
+| `TLS_BUFFER_ALLOC_FAILED` (111111140)
+| Kein Speicher: ein Puffer oder die Kopie der Cipher-Suite-Einschränkung (`SetCipherSuites`)
+  konnte nicht angelegt werden. Ohne die Einschränkung läuft der Handshake nicht (fail closed).
+
+| `TLS_RECORD_OVERFLOW` (111111146)
+| Die Gegenstelle hat einen TLS-Record gesendet, der größer als der Empfangspuffer ist (mehr, als
+  TLS erlaubt); er könnte nie vollständig werden
 
 | `TLS_HANDSHAKE_TIMEOUT` (111111142)
 | Handshake-Deadline abgelaufen (Supervisor)
@@ -619,7 +629,8 @@ NOTE: Die Werte der `TLS_xxx`- und `NCCN_xxx`-Codes entstehen per `AddErrMsg` fo
 
 | `SetCipherSuites`
 | SChannel-Default
-| Explizite Cipher-Suite-Liste (ALG_ID Array)
+| Explizite Cipher-Suite-Liste (ALG_ID Array, wird kopiert). `TLS_BUFFER_ALLOC_FAILED`, wenn die
+  Kopie scheitert; der Handshake scheitert dann, statt alle Cipher-Suites zu verwenden.
 |===
 
 === Server-Konfiguration
@@ -649,7 +660,7 @@ NOTE: Die Werte der `TLS_xxx`- und `NCCN_xxx`-Codes entstehen per `AddErrMsg` fo
 
 | `SetCipherSuites`
 | SChannel-Default
-| Explizite Cipher-Suite-Liste
+| Explizite Cipher-Suite-Liste (wird kopiert, siehe Client-Konfiguration)
 |===
 
 == Sequenzdiagramm: Vollständiger TLS-Client-Lifecycle
@@ -790,9 +801,10 @@ ConnectionsDisconnect -------+
 | Pro Ziel (unterschiedlicher Hostname) eine eigene TLS_Connection_Config erstellen.
   Sharing funktioniert nur wenn alle Connections dasselbe Ziel ansprechen.
 
-| Absturz / falsche Cipher-Suites nach Zerstören der Config
-| Die Config muss alle Connections überleben (Context referenziert Cipher-Suites, Validator
-  und Provider). Erst in `Protocol.Done` zerstören.
+| Absturz nach Zerstören der Config
+| Validator und Provider müssen alle Connections überleben (der Context referenziert sie; er
+  kopiert nur Target-Name und Cipher-Suites). Die Config zusammen mit ihnen erst in
+  `Protocol.Done` zerstören.
 
 | Server findet Zertifikat nicht (`TLS_SERVER_CERT_NOT_PROVIDED`)
 | Store/Scope prüfen (`TLS_DefaultServerCertProvider`: LocalMachine\MY), Suchkriterium,
