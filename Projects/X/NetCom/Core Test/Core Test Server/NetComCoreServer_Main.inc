@@ -79,6 +79,9 @@ Method NetComCoreServer.Init, uses xsi
   invoke ShowWindow, [xsi].hWnd, SW_SHOWNORMAL          ;Show application window
   invoke UpdateWindow, [xsi].hWnd                       ;Update window client area
 
+  ;Server connections are supervised (inactivity + TLS handshake timeout), same as the client
+  mov $ObjTmpl(NetComSupervisor).dInactivityTimeout, 60*10000000  ;60 seconds
+
   ;Initialize NetCom engine
   OCall [xsi].Server::NetComEngine.Init, xsi, offset $ObjTmpl(NetComSupervisor), \
                                               50, 1000, MSS_ETHERNET_IPVX
@@ -103,7 +106,8 @@ Method NetComCoreServer.Init, uses xsi
   invoke StrECopy, xax, $OfsCStr(" on ")
   invoke StrECopy, xax, [xsi].Server.pLocalHostName
   invoke StrECopy, xax, $OfsCStr(", listening at port ")
-  invoke StrCopy, xax, addr cPortStr
+  mov xcx, xax                                          ;32 bit: invoke uses eax for "addr"
+  invoke StrCopy, xcx, addr cPortStr
   invoke SetWindowText, [xsi].hWnd, addr cCaption       ;Set window caption
 
   DbgLine                                               ;Insert debug line for readability

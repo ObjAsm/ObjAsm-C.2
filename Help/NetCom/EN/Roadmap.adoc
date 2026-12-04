@@ -1,0 +1,198 @@
+= NetCom/TLS – Roadmap
+:toc:
+:revdate: 2026-12-04
+
+== Purpose
+
+This document collects planned and open changes to NetCom and the TLS layer. It is the starting
+point for future work: every item names the problem, the intended solution and, where available,
+the proposal with the details. Finished items are removed here and described in
+`CHANGELOG.adoc`.
+
+The identifiers `Oxx` are the numbers of the findings from the code reviews of the NetCom/TLS
+rework (as of November 2026). They stay stable and reappear in the changelog.
+
+[cols="1,4"]
+|===
+| Status | Meaning
+
+| Planned | Solution decided, not started yet
+| Open    | Problem confirmed, solution still to be decided
+| Verify  | Suspicion; confirm it with a test or a capture first
+| Idea    | Design proposal without a concrete need
+|===
+
+== Overview
+
+[cols="1,5,1,2"]
+|===
+| ID | Topic | Status | Details
+
+| O37 | Handle model: connections only by their ID | Open | <<o37>>
+| –   | Thread-safe UI notifications | Idea | <<ui>>
+| O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
+| O8  | No revocation check | Idea | <<o8>>
+| O20 | Credentials per connection (credential cache) | Open | <<o20>>
+| –   | ALPN | Idea | <<features>>
+| –   | Session resumption / credential cache | Idea | <<features>>
+| –   | Several server certificates by SNI | Idea | <<features>>
+| –   | Client certificate by dialog | Idea | <<features>>
+| –   | Rejecting renegotiation | Idea | <<features>>
+| –   | OpenSSL as a second TLS engine | Idea | <<features>>
+|===
+
+== NetCom application interface
+
+[[o37]]
+=== O37 – Handle model: connections only by their ID (Open)
+
+`ConnectTo` returns pointer and ID (xax/edx), `AcquireConnection(pConnection, dConnectionId)`
+needs both. The pointer is redundant (`AcquireConnection` walks the chain anyway) and tempts to
+use it directly; after the destruction it points to freed or reused memory.
+
+Intended: applications only store the ID; `AcquireConnection(dConnectionId)` looks it up under
+the pool lock and returns the locked pointer in xax (NULL = connection gone), valid until
+`ReleaseConnection`. Open decision: change `ConnectTo` itself (breaks external callers silently,
+an ID would be used as a pointer) or add a new method (e.g. `ConnectToId`) and document
+`ConnectTo` as "do not keep the result".
+
+[[ui]]
+=== Thread-safe UI notifications (Idea)
+
+Protocol callbacks run in worker threads; GUI applications have to call `PostMessage` on their
+own today. Proposal: an optional window in the protocol, to which the framework posts a message
+after each life cycle callback. Only sensible together with O37, because the message can identify
+the connection safely only by its ID.
+Details: `Proposals/ThreadSafeCallback-Proposal.adoc`.
+
+== TLS: security and correctness
+
+[[o2]]
+=== O2 – TLS 1.3 with `SCH_CREDENTIALS` (Verify, medium)
+
+The credentials use `SCHANNEL_CRED` (version 4) with `SP_PROT_TLS1_3` in the default mask.
+Microsoft documents TLS 1.3 only for `SCH_CREDENTIALS` (with `TLS_PARAMETERS`); on Windows 11 and
+Server 2022 this may fall back to TLS 1.2 or fail in `AcquireCredentialsHandle`. Windows 10 has no
+TLS 1.3 in SChannel, so it cannot be checked there.
+
+Intended: test on Windows 11 / Server 2022; switch to `SCH_CREDENTIALS`
+(`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). The cipher restriction
+then goes through `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
+
+[[o8]]
+=== O8 – No revocation check (Idea)
+
+`CertGetCertificateChain` runs without revocation flags; revoked certificates are not detected.
+
+Intended: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` behind a config switch (costs
+network accesses during the handshake).
+
+[[o20]]
+=== O20 – Credentials per connection (Open, low)
+
+Every connection acquires its own credentials (`AcquireCredentialsHandle`), on the server side
+with a store lookup on every ClientHello; this costs CPU on every handshake (formerly part of
+O10). The certificate selection in the store and the SNI contract (part 1) are implemented, see
+<<done,Already implemented>>.
+
+Intended: cache credentials, on the server side per SNI (see the session resumption proposal,
+credential cache). The serial number is unique only per issuer; a search by issuer and serial
+number (`CERT_FIND_SUBJECT_CERT`) would be possible, but the thumbprint already covers the need.
+
+[[features]]
+== TLS: new features (proposals)
+
+[cols="2,1,4"]
+|===
+| Topic | Status | Proposal and notes
+
+| ALPN (negotiation of the application protocol, e.g. HTTP/2)
+| Idea
+| `Proposals/ALPN-Proposal.adoc`. Windows 8.1 and later; only concerns `TLS_Connection_Config` and
+  `TLS_SChannelContext` (`ApplyConfig`, first ISC call), not NetCom.
+
+| Session resumption and credential cache
+| Idea
+| `Proposals/SessionResumption-Proposal.adoc`. Easy on the client side, the server side needs a
+  credential cache; that also helps with O20.
+
+| Several server certificates by SNI (`TLS_MultiCertProvider`)
+| Idea
+| `Proposals/MultiCertProvider-Proposal.adoc`. The SNI infrastructure, the SNI contract and the
+  certificate selection exist (O20, part 1).
+
+| Client certificate by dialog (`TLS_UIClientCertProvider`)
+| Idea
+| `Proposals/ClientCertProvider-Proposal.adoc`, variant B. Problem: `GetClientCert` runs in the
+  worker thread.
+
+| Rejecting renegotiation (`bAllowRenegotiation`)
+| Idea
+| `Proposals/Renegotiation-Proposal.adoc`. The handling of renegotiation itself is implemented.
+  With SChannel the client cannot ignore a HelloRequest (`DecryptMessage` then returns only
+  `SEC_E_CONTEXT_EXPIRED`); rejecting therefore means ending the connection.
+
+| OpenSSL as a second TLS engine
+| Idea
+| `Proposals/OpenSSLEngine-Proposal.adoc`. A large sub-project; the groundwork (data path in the
+  TLS context, O40/O41) is done.
+|===
+
+[[done]]
+== Already implemented
+
+For classifying the proposals:
+
+* Renegotiation and TLS 1.3 post-handshake messages: `Proposals/Renegotiation-Proposal.adoc`, the
+  reference is `TLS-Architecture.adoc`.
+* `TLS_DefaultClientCertProvider` (variant A): `Proposals/ClientCertProvider-Proposal.adoc`.
+* Server-side SNI: `TLS-Architecture.adoc`, section "Server-side SNI (Multi-vhost)".
+* NetCom without TLS code and `TLS_Context.ApplyConfig` (O38, O39): `CHANGELOG.adoc`.
+* Answering the peer's close_notify with `ApplyControlToken` (O7): `CHANGELOG.adoc`.
+* Client without a certificate on an optional certificate request (O43): `CHANGELOG.adoc`.
+* Application data during a TLS 1.2 renegotiation ends the connection, SChannel cannot deliver it
+  (O42): `TLS-Architecture.adoc`, section "Renegotiation".
+* Fatal alert when the certificate check fails (O45): `TLS-Architecture.adoc`, section
+  "ValidatePeer".
+* An oversized TLS record ends the handshake or the connection at once instead of after a
+  timeout (O4): `TLS-Architecture.adoc`, section "Reassembly Buffer".
+* The cipher suite array is copied, a restriction that is not available makes the handshake fail
+  (O6): `CHANGELOG.adoc`.
+* Fatal alert when the server rejects the ClientHello; `Close, FALSE` closes with a FIN instead
+  of an RST; transport errors during the handshake report `OnHandshakeFailed` (O46):
+  `TLS-Architecture.adoc`, section "Handshake Completion and Certificate Validation".
+* Thread-safe `TLS_Connection_Config` (SRWLOCK, `LockRead` / `UnlockRead`; O18):
+  `TLS-Architecture.adoc`, section "TLS_Connection_Config".
+* `TranslateError` in the character type of the build, `bValidatorIsSet` removed (O10, without
+  the item "credentials per connection", which belongs to O20 now): `CHANGELOG.adoc`.
+* Certificate selection in the store: `FindCert` takes, among all matches, the valid certificate
+  with the matching EKU and a private key with the latest `NotAfter`; `GetServerCert` receives a
+  checked lowercase copy of the SNI name (O20, part 1): `API.adoc`, section "Server Certificate
+  Provider".
+* Record handling in the TLS context (`TLS_Context.SendData` / `ProcessReceived`), NetCom without
+  access to the reassembly buffer (O40, O41): `TLS-Architecture.adoc`, section "Layer Boundary
+  NetCom / TLS Context".
+
+== How to make changes
+
+. Object header: increase `Version:` and add a line under `Notes`.
+. Build all four variants (32/64 bit, ANSI/WIDE). Library objects do not include the Windows
+  headers they need; the application does.
+. Mind the load order: `TLS_Context` before `NetCom`, the other TLS objects after their ancestors,
+  `TLS_SChannelContext` after `TLS_Connection_Config` and `NetCom` (`TLS-Architecture.adoc`,
+  section "Framework Dependencies and Load Order").
+. Test with the programs in `Projects/X/NetCom` (Core Test, Stress Test, TLS Test, Small Reverse
+  Proxy Server); TLS changes also against `openssl s_server` / `s_client` (on Windows drive
+  `openssl` through a console: with a redirected stdin it reads the socket only after the next
+  input line).
+. Change the documentation in DE and EN at the same time: the affected architecture, schema and
+  API documents, `CHANGELOG.adoc` (entry under "Unreleased"), this roadmap (remove the item or
+  change its status) and the status section of the affected proposal.
+. Describe larger new work as a proposal in `Proposals/` first (DE and EN) and add it here.
+
+== Related documentation
+
+* `CHANGELOG.adoc` – implemented changes
+* `Proposals/` – design proposals
+* `TLS-Architecture.adoc`, `NetCom-Architecture.adoc`, `TLS-Schema.adoc`, `API.adoc`
+* `../DE/Roadmap.adoc` – German version

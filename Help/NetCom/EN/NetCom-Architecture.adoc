@@ -1,0 +1,841 @@
+= NetCom Architecture – IOCP-based Network Subsystem
+:author: ObjAsm
+:revdate: 2026-12-04
+:toc:
+
+== Overview
+
+NetCom is the asynchronous network subsystem of ObjAsm, based on Windows I/O Completion
+Ports (IOCP). It supports TCP streaming (client and server), optional TLS encryption,
+pool-based memory management, flow control in both directions and event-driven
+protocol processing.
+
+The flows (threads, completions, receiving, sending, destruction, supervisor) are shown in the
+chapter <<flows>>.
+
+== Object Relationships
+
+----
+                         ┌───────────────────┐
+          ┌─────────────→│    Application    │←──────────┐
+          │              │───────────────────│           │
+          │              │                   │           │          Security
+          │              │                   │    ──────────────→  NetComSupervisor
+          │               ───────────────────    │       │
+          │                                      │       │          Functionality
+          │       ┌───────────────────┐          │       │         ┌───────────────────┐
+          │   ──→│   NetComEngine    │←──────────────┐  │    ────→│  NetComProtocol   │
+          │  │   │───────────────────│     │     │   │  │   │     │───────────────────│
+          └──│───│ pOwner            │     │     │   └──│───│─────│ pOwner            │
+             │   │        pSupervisor│─────│─────        │  │     │                   │
+             │    ───────────────────      │             │  │      ───────────────────
+             │                             │             │  │
+             │           ┌────────────────────┐          │  │     ┌───────────────────┐
+             │       ──→│ ConnectionPool     │    ───────│──────→│  NetComIOJobPool  │
+             │      │   │────────────────────│       │   │  │    │───────────────────│
+             └──────│───│ pOwner             │       │   │  └────│ pOwner            │
+                    │   │     pIOJobPool     │───────    │       │ dBufferSize       │
+                    │    ────────────────────            │        ───────────────────
+                    │                                    │
+                    │           ┌───────────────────┐    │        ┌───────────────────┐
+                    │          │ NetComConnection  │←────│───────│    NetComIOJob    │
+                    │          │───────────────────│     │       │───────────────────│
+                    └──────────│ pOwner            │     │       │                   │
+                               │       pProtocol  │─────        │                   │
+                               │       pTLSContext│              │                   │
+                               │       pCritSect  │              │                   │
+                                ───────────────────               ───────────────────
+----
+
+== Core Objects
+
+[cols="2,4"]
+|===
+| Object | Responsibility
+
+| `NetComEngine`
+| IOCP core. Manages worker threads, connection chain, IOJob pool and listener sockets.
+  Entry point for `ConnectTo` (client) and `StartListening` (server). Assigns the
+  connection IDs (`dNextConnectionId`) and offers `AcquireConnection` / `ReleaseConnection`
+  to application threads. Closed listeners stay in `RetiredListeners` until `Done`.
+
+| `NetComConnection`
+| A single TCP connection. Owns socket, flags, RcvIOJobChain, PlaintextChain,
+  PendingSendChain and optionally pTLSContext. Serialized through `pCritSect`: its own
+  CritSect or – for a partner created with `NewPartner` – the one of the lock owner.
+  `dConnectionId` is unique and is set to 0 on destruction.
+
+| `NetComProtocol`
+| Abstract protocol layer (event sink). The application derives from it and implements
+  `OnConnected`, `OnDisconnected`, `OnError`, `ProcessData`, `OnSendQueueLow` etc.
+  `dMaxRcvBuffered` limits the unconsumed receive data per connection.
+
+| `NetComConnectionPool`
+| DataPool for NetComConnections. Fixed fragment size, thread-safe via CritSect (pool lock).
+  Also protects the ConnectionChain.
+
+| `NetComIOJobPool`
+| DataPool for IOJobs. Each IOJob = OVERLAPPED + header + WSABUF + data buffer of size
+  `dBufferSize` (parameter of `NetComEngine.Init`).
+
+| `NetComSupervisor`
+| Monitoring thread. Checks inactivity, handshake, receive pause and TLS shutdown timeouts
+  and destroys connections that are marked for destruction and ready.
+|===
+
+[[flows]]
+== Flow Diagrams
+
+=== Overall Flow: Threads and Paths
+
+----
+┌────────────────────────────────┐          ┌────────────────────────────────┐
+│ Application threads (UI, own)  │          │ NetComSupervisor thread        │
+│                                │          │ every dCycleTime ms (250)      │
+│ Engine.Init, StartListening    │          │                                │
+│ ConnectTo  → xax = p, edx = ID │          │ check timeouts                 │
+│ AcquireConnection(p, ID)       │          │ Destroy: ReadyToDestroy?       │
+│   QueueSend / Disconnect / ... │          │   → FreeRessources → Done      │
+│ ReleaseConnection(p)           │          │   → Pool.FreeItem              │
+└───────────────┬────────────────┘          └───────────────┬────────────────┘
+                │ WSASend / ConnectEx / ...                 │ Close / QueueDestroy
+                │ PostQueuedCompletionStatus                │ (synth. completions)
+                ▼                                           ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│                          IOCP  (NetComEngine.hIOCP)                          │
+│  real completions:   Key = Connection, COMPLETION_KEY_SOCK_ACCEPTED (Accept) │
+│  synthetic:          DISCONNECTED, CLOSED, VOID, KILL_WORKER                 │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       │ GetQueuedCompletionStatus
+                                       ▼
+┌──────────────────────────────────────────────────────────────────────────────┐
+│ Worker threads (one per logical CPU): NetComEngine.WorkerJob                 │
+│   lock connection (pCritSect) → handler → LeaveConnection                    │
+└──────────────────────────────────────┬───────────────────────────────────────┘
+                                       ▼
+┌────────────────────────────────┐          ┌────────────────────────────────┐
+│ NetComConnection               │─────────→│ TLS_Context (optional)         │
+│ OnAccepted, OnConnected,       │←─────────│ Handshake, Decrypt, Encrypt,   │
+│ OnReceived(TLS), OnSent,       │          │ Shutdown (close_notify)        │
+│ OnError, CheckSndQueueLow      │          └────────────────────────────────┘
+└───────────────┬────────────────┘
+                ▼
+┌────────────────────────────────┐
+│ NetComProtocol (application)   │
+│ Allocate, IsDataComplete?,     │
+│ ProcessData, OnConnected ...   │
+│ OnDisconnected, OnClosed,      │
+│ OnSendQueueLow, Release        │
+└────────────────────────────────┘
+----
+
+All protocol callbacks run in a worker thread (or in the supervisor thread for timeouts) and
+always with the connection locked. Application threads work with a connection only between
+`AcquireConnection` and `ReleaseConnection`.
+
+[[flow-worker]]
+=== Worker Dispatch (NetComEngine.WorkerJob)
+
+----
+WorkerJob (loop)
+  │
+  ├─ pIOJob = NULL, Key = 0
+  ├─ GetQueuedCompletionStatus(INFINITE)
+  │    └─ FALSE and pIOJob = NULL: no packet → IOCP closed? end : continue
+  │
+  ├─ Key = KILL_WORKER ──────────────────────────────→ end thread
+  │
+  ├─ Key = DISCONNECTED  (pIOJob = Connection)
+  │    ├─ TryEnter(pCritSect) busy ──────────────────→ re-post, continue
+  │    └─ Protocol.OnDisconnected(dDisconnectDirection, dDisconnectError)
+  │       → NCC_DISCONNECTED_DELIVERED → LeaveConnection
+  │
+  ├─ Key = CLOSED  (pIOJob = Connection)
+  │    ├─ TryEnter(pCritSect) busy ──────────────────→ re-post, continue
+  │    ├─ DISCONNECTED posted, not delivered ────────→ Leave + re-post (order!)
+  │    └─ Protocol.OnClosed → NCC_CLOSED_DELIVERED → LeaveConnection
+  │
+  ├─ Key = VOID  (pIOJob = Connection) → EnterCriticalSection → LeaveConnection
+  │
+  └─ real completion  (Key = Connection; SOCK_ACCEPTED: connection from ACCEPT_DATA)
+       ├─ EnterCriticalSection(pCritSect), LastTime = now
+       ├─ WSAGetOverlappedResult
+       ├─ set IOF_JOB_COMPLETED, dPendingIOJobs--
+       ├─ success: RECV → OnReceived        SEND    → OnSent
+       │           ACCEPT → OnAccepted      CONNECT → OnConnected
+       ├─ error:   SEND → dSndQueuedIOJobs--, CheckSndQueueLow
+       │           RECV → dRcvQueuedIOJobs--
+       │           → OnError(pIOJob, dError)
+       └─ LeaveConnection
+            ├─ with supervisor: Leave only
+            └─ without supervisor: ReadyToDestroy? → destroy (also the waiting lock owner)
+----
+
+=== Receive Path (NetComConnection.OnReceived)
+
+----
+OnReceived(pIOJob)                                  [worker, connection locked]
+  │ dRcvQueuedIOJobs--
+  │
+  ├─ 0 bytes = FIN: NCC_SHUTDOWN_SND_REMOTE, free the IOJob
+  │    ├─ NCC_TLS_SHUTDOWN_PENDING (our close_notify is out, the peer's is missing)
+  │    │     → ShutdownSend: own FIN, DISCONNECTED(SD_SEND, TLS_TRUNCATED)
+  │    ├─ TLS and NCC_SHUTDOWN_SND_LOCAL → teardown already complete, do nothing
+  │    ├─ TLS otherwise = FIN without close_notify (truncation)
+  │    │     → ShutdownSend: shutdown(SD_SEND), DISCONNECTED(SD_RECEIVE, TLS_TRUNCATED)
+  │    │     → during the first handshake also OnHandshakeFailed + OnError(TLS_TRUNCATED),
+  │    │       QueueDestroy + Close
+  │    └─ without TLS → Disconnect(SD_RECEIVE)
+  │
+  ├─ TLS:
+  │    ├─ QueueReceive (next WSARecv; not while paused / closed / destroying)
+  │    ├─ TLS_Context.ProcessReceived (CritSect held):
+  │    │     ReadReceived: completed IOJobs → reassembly buffer → Handshake | Decrypt
+  │    │     → DeliverPlaintext → PlaintextChain → IsDataComplete? → ProcessData
+  │    │     (Decrypt also after our close_notify, until the peer's close_notify arrives)
+  │    └─ CheckRcvLimit
+  │
+  └─ without TLS:
+       ├─ Protocol.IsDataComplete?(pConnection, pIOJob)   (scans RcvIOJobChain)
+       │    ├─ ERROR_BAD_PROTOCOL / ERROR_USER_QUIT → Disconnect, QueueDestroy, Close(TRUE)
+       │    └─ n > 0 → Protocol.ProcessData(n) → free the consumed IOJobs
+       │               (stops at the first IOJob without IOF_JOB_COMPLETED)
+       ├─ CheckRcvLimit: more than dMaxRcvBuffered unconsumed
+       │    → OnError(NCCN_RCV_LIMIT_EXCEEDED) + QueueDestroy + Close(TRUE)
+       └─ QueueReceive – only AFTER the protocol
+----
+
+At most one WSARecv is outstanding per connection (`dRcvQueuedIOJobs`). In the plain path the
+next one is posted only after the protocol: otherwise a synchronously completed WSARecv would
+already be in the chain while its completion is still in the queue.
+
+=== Send Path and Send Backpressure
+
+----
+QueueSend(pData, dSize)                   [worker callback or application thread with Acquire]
+  │ EnterCriticalSection(pCritSect)
+  ├─ TLS_STATE_DATA           → FlushPendingTLS, TLS_Context.SendData (not while
+  │                              NCC_SND_PAUSED) → Encrypt + QueueSendRaw per record
+  ├─ TLS_STATE_NONE/HANDSHAKE → copy into the PendingSendChain (flushed after the handshake)
+  ├─ TLS_STATE_SHUTDOWN/ERROR → send nothing, return 0
+  └─ without TLS              → QueueSendRaw (not while NCC_SND_PAUSED)
+                                     │ stops at NCC_CLOSED; SSPI tokens come here directly
+                                     │ and ignore a send pause
+                                     │
+                                     ▼
+                                DoSndIOJob: WSASend, dPendingIOJobs++, dSndQueuedIOJobs++
+                                  dSndQueuedIOJobs ≥ dSndHighWtrMrk → NCC_SND_QUEUE_HIGH
+                                  immediate error → OnError (connection still locked)
+
+Send completion (worker) → OnSent: dSndQueuedIOJobs--, free IOJob → CheckSndQueueLow
+Send failed              → dSndQueuedIOJobs--, CheckSndQueueLow, OnError
+
+CheckSndQueueLow: dSndQueuedIOJobs ≤ dSndLowWtrMrk
+  → clear NCC_SND_PAUSED
+  → if NCC_SND_QUEUE_HIGH was set: clear it + Protocol.OnSendQueueLow (once per cycle)
+----
+
+=== Life Cycle and Destruction
+
+----
+Create    ConnectTo / NewAcceptor / NewPartner → CreateConnection
+            Pool.NewItem (into the ConnectionChain) → Init(pOwner, pProtocol)
+              pCritSect = own CritSect or the one of the lock owner (NewPartner)
+              assign dConnectionId (never 0)
+              Protocol.Allocate – error: no socket, Init returns the error,
+                                  CreateConnection returns the connection to the pool
+            QueueConnect / QueueAccept
+              error → DiscardConnection (close the socket directly, no completions)
+
+Running   IO completions (worker), timeouts (supervisor)
+
+End       Disconnect   → shutdown or TLS close_notify, DISCONNECTED (exactly once)
+          Close        → closesocket, DISCONNECTED (if not yet) + CLOSED
+          QueueDestroy → NCC_QUEUE_DESTROY
+
+Destroy (supervisor cycle; without supervisor: LeaveConnection in the worker)
+  TryEnter(pCritSect) busy → next cycle
+  ReadyToDestroy?
+    ├─ no NCC_QUEUE_DESTROY or dPendingIOJobs > 0    → no
+    ├─ not closed yet                                → Close(TRUE), no (retried later)
+    ├─ CLOSED / DISCONNECTED not delivered yet       → no
+    ├─ dLockUsers > 0 (a partner uses the CritSect)  → no
+    └─ otherwise yes
+  dConnectionId = 0 (under the pool lock: AcquireConnection fails from now on)
+  FreeRessources: Protocol.Release, free the IOJob chains, relieve the lock owner (dLockUsers--)
+  Leave → Done (deletes its own CritSect) → Pool.FreeItem
+----
+
+[[flow-supervisor]]
+=== Supervisor Cycle (NetComSupervisor.WorkerJob)
+
+----
+every dCycleTime ms, alternately forward/backward through the ConnectionChain
+  enter pool lock
+  per connection:
+    ├─ pCritSect = NULL (not initialized yet)             → skip
+    ├─ waiting acceptor (QUEUE_ACCEPT without ACCEPTED)   → skip
+    ├─ TryEnter(pCritSect) busy                           → in the next cycle
+    ├─ TLS shutdown timeout (dTLSShutdownTimeout, 5 s)    → QueueDestroy + Close(TRUE)
+    ├─ handshake timeout (dHandshakeTimeout, 15 s from StartTime, first handshake only)
+    │     → pool lock released: OnHandshakeFailed + OnError(TLS_HANDSHAKE_TIMEOUT)
+    │     → QueueDestroy + Close(TRUE)
+    ├─ pause timeout (dRcvPauseTimeout, 60 s from PauseReceive)
+    │     → pool lock released: OnError(NCCN_RCV_PAUSE_TIMEOUT) → QueueDestroy + Close(TRUE)
+    ├─ inactivity (dInactivityTimeout, not during a pause)
+    │     → Disconnect(SD_SEND), QueueDestroy
+    │     → Close(TRUE) only without a pending TLS close_notify (the RST would discard it)
+    ├─ Leave(pCritSect)
+    └─ NCC_QUEUE_DESTROY and dPendingIOJobs = 0 → TryEnter → ReadyToDestroy? → destroy
+  leave pool lock
+----
+
+=== Locking Rules
+
+----
+Connection lock (pCritSect, recursive)         Pool lock (ConnectionPool.CritSect)
+  ├─ Worker: before every completion             ├─ ConnectionChain, NewItem/FreeItem
+  ├─ Close, Disconnect, QueueDestroy,            ├─ supervisor pass
+  │  QueueSend, QueueReceive, Pause/Resume       ├─ ConnectionsApply
+  └─ application: AcquireConnection              └─ AcquireConnection (lookup + ID check)
+
+Allowed blocking order: connection → pool
+Pool → connection only with TryEnterCriticalSection (busy: release the pool lock, retry later)
+No protocol callbacks under the pool lock
+Never wait blocking for another connection inside a callback
+  (exception: partners with a shared CritSect, NewPartner)
+----
+
+== IOCP Worker Thread (WorkerJob)
+
+The worker thread is the heart of the engine. Several worker threads run in parallel and wait
+on `GetQueuedCompletionStatus`. The flow is shown above in <<flow-worker>>.
+
+=== Dispatch Logic
+
+----
+pIOJob = NULL, xCompletionKey = 0        ; not written when no packet arrives
+GetQueuedCompletionStatus(hIOCP, &dBytesTransfered, &xCompletionKey, &pIOJob, INFINITE)
+FALSE and pIOJob == NULL → no packet (IOCP closed → end, otherwise continue)
+
+switch (xCompletionKey):
+  COMPLETION_KEY_KILL_WORKER   → end thread
+  COMPLETION_KEY_DISCONNECTED  → synthetic: deliver OnDisconnected to the protocol
+  COMPLETION_KEY_CLOSED        → synthetic: deliver OnClosed to the protocol
+  COMPLETION_KEY_VOID          → purge / synthetic void
+  COMPLETION_KEY_SOCK_ACCEPTED → accept completion
+  <connection pointer>         → normal IO completion (Recv/Send/Connect)
+----
+
+=== Normal IO Completion
+
+1. `EnterCriticalSection(pCritSect)`, update `LastTime`
+2. `WSAGetOverlappedResult` → check success/failure
+3. Set `IOF_JOB_COMPLETED`, decrement `dPendingIOJobs`
+4. Dispatch by operation:
+   – `IOJOB_RECV` → `NetComConnection.OnReceived`
+   – `IOJOB_SEND` → `NetComConnection.OnSent`
+   – `IOJOB_CONNECT` → `NetComConnection.OnConnected`
+   – `IOJOB_ACCEPT` → `NetComConnection.OnAccepted`
+   – error → correct the counters (SEND: `dSndQueuedIOJobs--` + `CheckSndQueueLow`,
+     RECV: `dRcvQueuedIOJobs--`), then `NetComConnection.OnError`
+5. `NetComEngine.LeaveConnection`: without a supervisor, a connection for which
+   `ReadyToDestroy?` is true is destroyed here; otherwise only `LeaveCriticalSection`
+
+=== Synthetic Completions
+
+For asynchronous life cycle events that do not come directly from IOCP:
+
+[cols="2,3"]
+|===
+| Key | Purpose
+
+| `COMPLETION_KEY_DISCONNECTED`
+| Deliver `OnDisconnected` to the protocol. Posted by `Disconnect`/`Close`/the FIN path (exactly
+  once, `NCC_DISCONNECT_POSTED`). Protected by the CritSect, re-posted on contention.
+
+| `COMPLETION_KEY_CLOSED`
+| Deliver `OnClosed` to the protocol. Posted by `Close` after `closesocket`. Re-posted as long
+  as a posted DISCONNECTED has not been delivered yet (order OnDisconnected → OnClosed).
+
+| `COMPLETION_KEY_VOID`
+| General synthetic completion (e.g. purge).
+|===
+
+After both life cycle events the worker calls `LeaveConnection`: they are usually the last
+events of a connection, and their delivery is a precondition for the destruction.
+
+== Connection Flags (dFlags)
+
+=== Shutdown Direction
+
+[cols="2,1,3"]
+|===
+| Flag | Bit | Meaning
+
+| `NCC_SHUTDOWN_RCV_REMOTE` | 0 | Peer closed the receive direction
+| `NCC_SHUTDOWN_SND_REMOTE` | 1 | Peer closed the send direction (FIN received)
+| `NCC_SHUTDOWN_RCV_LOCAL`  | 2 | We closed the receive direction
+| `NCC_SHUTDOWN_SND_LOCAL`  | 3 | We closed the send direction (shutdown SD_SEND)
+|===
+
+=== Life Cycle Control
+
+[cols="2,1,3"]
+|===
+| Flag | Bit | Meaning
+
+| `NCC_CLOSED`              | 4  | Socket is closed (closesocket executed)
+| `NCC_QUEUE_DESTROY`       | 5  | Marked for destruction (see `ReadyToDestroy?`)
+| `NCC_QUEUE_ACCEPT`        | 6  | Accept queued
+| `NCC_ACCEPTED`            | 7  | Accept completed
+| `NCC_QUEUE_CONNECT`       | 8  | Connect queued
+| `NCC_CONNECTED`           | 9  | Connect completed
+| `NCC_BIND`                | 10 | Bind to a local address requested (`QueueConnect` with pLocalAddr)
+| `NCC_BOUND`               | 11 | Bind succeeded
+| `NCC_DONE`                | 12 | Done was called (object finalized)
+|===
+
+=== TLS Shutdown Life Cycle
+
+[cols="2,1,3"]
+|===
+| Flag | Bit | Meaning
+
+| `NCC_TLS_SHUTDOWN_PENDING`    | 13 | TLS close_notify sent, waiting for the peer's answer
+| `NCC_DISCONNECT_POSTED`       | 14 | COMPLETION_KEY_DISCONNECTED posted to the IOCP (exactly once)
+| `NCC_DISCONNECTED_DELIVERED`  | 15 | OnDisconnected was delivered to the protocol
+| `NCC_CLOSED_DELIVERED`        | 16 | OnClosed was delivered to the protocol
+|===
+
+=== Flow Control / Error
+
+[cols="2,1,3"]
+|===
+| Flag | Bit | Meaning
+
+| `NCC_RCV_PAUSED`     | 24 | Receive paused (`PauseReceive`): no new WSARecv until `ResumeReceive`
+| `NCC_SND_PAUSED`     | 25 | Send paused: `QueueSend` accepts no application data (SSPI tokens
+                              are still sent). Cleared in `CheckSndQueueLow`, but currently not
+                              set anywhere
+| `NCC_SND_QUEUE_HIGH` | 26 | Send queue reached `dSndHighWtrMrk` → `OnSendQueueLow` follows
+| `NCE_ACCEPT`         | 27 | Error on accept
+| `NCE_CONNECT`        | 28 | Error on connect
+| `NCE_SEND`           | 29 | Error on send
+| `NCE_RECEIVE`        | 30 | Error on receive
+| `NCE_UNKNOWN`        | 31 | Error on an unknown operation
+|===
+
+== Connection Life Cycle
+
+----
+[CreateConnection] Pool.NewItem → Init(pOwner, pProtocol)
+  → set pCritSect (own or the lock owner's), assign dConnectionId
+  → Protocol.Allocate(pConnection)          ; create TLS context + Init etc.
+                                            ; error → no socket, connection discarded
+  → QueueConnect / QueueAccept              ; error → DiscardConnection
+  ConnectTo returns xax = connection, edx = dConnectionId (read before the first IO)
+
+[IOCP Completion] → OnConnected / OnAccepted
+  → Client: (TLS) OnConfigureTLS → ApplyConfig → StartClientHandshake
+            → Protocol.OnConnected
+  → Server: Protocol.OnAccepted → Admit(TRUE)
+            → (TLS) OnConfigureTLS → ApplyConfig → StartServerHandshake
+            → new acceptor while the listener is open
+
+[Data Transfer] → QueueReceive / QueueSend
+  → OnReceived / OnSent → Protocol.IsDataComplete? / ProcessData / OnSendQueueLow
+
+[Disconnect] → Disconnect(direction)                     ; enters the CritSect
+  → lifts a receive pause (except SD_RECEIVE)
+  → (TLS, session active, direction != SD_RECEIVE) TLS_Context.Shutdown → send close_notify,
+    TCP shutdown only after the peer's answer, the peer's data is delivered until then;
+    if Shutdown fails: immediate TCP shutdown, result TLS_SHUTDOWN_FAILED (details: disconnect flow)
+  → otherwise: shutdown(hSocket, direction) → set NCC_SHUTDOWN_xxx
+  → PostQueuedCompletionStatus(DISCONNECTED)
+
+[Close] → Close(abortive)                                ; enters the CritSect
+  → post DISCONNECTED if not done yet
+  → graceful (FALSE): shutdown(SD_SEND) first           ; FIN, see note below
+  → set NCC_CLOSED → closesocket
+  → PostQueuedCompletionStatus(CLOSED)
+
+[Destroy] → QueueDestroy → set NCC_QUEUE_DESTROY
+  → supervisor (or worker without supervisor): TryEnter + ReadyToDestroy?
+  → dConnectionId = 0 → FreeRessources → Protocol.Release → Done → Pool.FreeItem
+----
+
+NOTE: `closesocket` resets a TCP connection (RST) while an overlapped receive is pending, and a
+connection normally has one outstanding. The RST discards data the peer has not read yet, e.g.
+a final response or a TLS alert. Therefore `Close(FALSE)` sends the FIN with
+`shutdown(SD_SEND)` first (since NetComConnection C.1.8, O46).
+
+== Disconnect Flow (Detail)
+
+=== Self-initiated Disconnect (SD_SEND / SD_BOTH)
+
+----
+Disconnect(SD_SEND or SD_BOTH)
+  ResumeReceive (a pause would block the peer's answer)
+  if TLS + TLS_STATE_DATA:
+    TLS_Context.Shutdown → close_notify via SendToken → QueueSendRaw
+    success → set NCC_TLS_SHUTDOWN_PENDING, LastTime = now
+              ExitMethod (no TCP shutdown yet! the peer's data is still delivered,
+              its close_notify completes the teardown in TLS_Context.ProcessReceived)
+    failure → result TLS_SHUTDOWN_FAILED (TLS state ERROR), continue as without TLS
+  shutdown(hSocket, direction)
+  set NCC_SHUTDOWN_xxx_LOCAL
+  PostQueuedCompletionStatus(DISCONNECTED) with the result (if not posted yet)
+----
+
+=== Peer-initiated Disconnect (FIN received)
+
+----
+OnReceived: dBytesConsumed == 0 (FIN)
+  set NCC_SHUTDOWN_SND_REMOTE
+  if NCC_TLS_SHUTDOWN_PENDING:
+    → initiator path: the peer sends FIN instead of close_notify → own FIN,
+      DISCONNECTED (SD_SEND) with TLS_TRUNCATED
+  elseif pTLSContext != NULL:
+    if NCC_SHUTDOWN_SND_LOCAL:
+      → already complete (the responder has already sent close_notify) → do nothing
+    else:
+      → truncated close: shutdown(SD_SEND) + DISCONNECTED with TLS_TRUNCATED
+        (only if nothing was posted yet); during the first handshake also
+        OnHandshakeFailed + OnError(TLS_TRUNCATED), QueueDestroy + Close
+  else:
+    → non-TLS: Disconnect(SD_RECEIVE)
+----
+
+== IOJob Management
+
+=== Structure
+
+Offsets for 64 bit (in 32 bit OVERLAPPED and the pointers are smaller):
+
+----
+IOJOB:
+  [+00h] OVERLAPPED           ; IOCP requirement (must be the first member)
+  [+20h] wOperation   WORD    ; IOJOB_RECV / IOJOB_SEND / IOJOB_CONNECT / IOJOB_ACCEPT
+  [+22h] wFlags       WORD    ; IOF_JOB_COMPLETED
+  [+24h] dBytesConsumed DWORD ; received/sent bytes
+  [+28h] SDLL_ITEM            ; link in RcvIOJobChain / PlaintextChain / PendingSendChain
+  [+38h] WSABUF               ; pointer + size of the data buffer
+  [+48h] DataBuffer[]         ; payload data (dBufferSize bytes)
+----
+
+=== Buffer Size
+
+`dBufferSize` is the last parameter of `NetComEngine.Init`. A WSARecv returns at most this many
+bytes, and the send water marks count IOJobs, not bytes.
+
+[cols="2,3"]
+|===
+| Application | Recommendation
+
+| Small messages, little data
+| `MSS_ETHERNET_IPVX` (1460 bytes)
+
+| Streaming / proxy (e.g. SRPS)
+| 16 KB (`SRPS_IOJOB_BUFFER_SIZE`)
+
+| TLS
+| 16 KB + 1 KB (`TT_IOJOB_BUFFER_SIZE`): a complete TLS record including header and
+  trailer fits into one IOJob, `TLS_Context.SendData` then queues one IOJob per record
+|===
+
+Measured (4 × 50 MB TLS echo through SRPS): 16 KB IOJobs lower the CPU time of SRPS from about
+11 s to 2 s and double the throughput compared to MSS-sized IOJobs.
+
+=== Pool-based Management
+
+* `NetComIOJobPool` (DataPool) allocates IOJobs in fixed blocks
+* `NewItem(wOperation)` → take an IOJob from the pool + set the operation
+* `FreeItem(pIOJob)` → return the IOJob to the pool; blocks that become empty are freed
+  (a stale pointer can afterwards not even be read)
+* Thread-safe via CritSect in the pool
+
+=== RcvIOJobChain
+
+Linked list (SDLL) of the receive IOJobs of a connection.
+Order = TCP byte sequence (append order in `DoRcvIOJob`).
+
+* `DoRcvIOJob`: post WSARecv + append the IOJob to the chain + dPendingIOJobs++
+* `QueueReceive`: posts at most one WSARecv (`dRcvQueuedIOJobs`), not during a pause
+* `OnReceived` (plain): first `IsDataComplete?`/`ProcessData`, then the next WSARecv
+* Only IOJobs with `IOF_JOB_COMPLETED` contain valid data; the consume loop and
+  `IsDataComplete?` must stop at the first IOJob that is not completed
+* `OnError` (RECV): remove the IOJob from the chain + return it to the pool
+
+=== IOJob Accumulation and Receive Limit
+
+For *plain connections* each received IOJob stays in the RcvIOJobChain until
+`IsDataComplete?` detects a complete message. For *TLS connections* the IOJob data is copied
+into the reassembly buffer immediately, the plaintext ends up in the `PlaintextChain`.
+For details see `TLS-Architecture.adoc`, section "Reassembly Buffer as Consolidation Layer".
+
+In both cases `NetComProtocol.dMaxRcvBuffered` (default 1 MB, 0 = no limit) limits the
+unconsumed data: after every receive `CheckRcvLimit` counts the completed IOJobs in
+RcvIOJobChain and PlaintextChain. If the limit is exceeded, `OnError(NCCN_RCV_LIMIT_EXCEEDED)`
+and an abortive teardown follow. Protocols that buffer whole messages must set the limit to
+their largest message (Stress Test: 64 MB).
+
+== Error Handling
+
+=== NetComConnection.OnError
+
+Central error handler for failed IOCP completions.
+
+Guards (in this order):
+
+1. **NCC_CLOSED**: socket is closed → free the IOJob, suppress the error
+2. **NCC_SHUTDOWN_SND_LOCAL + pTLSContext**: TLS shutdown active → free the IOJob,
+   suppress WSAESHUTDOWN (10058) / WSAECONNRESET. The shutdown can no longer be
+   completed → QueueDestroy + Close(TRUE) without notifying the protocol
+3. **No guard**: forward the error to `NetComProtocol.OnError`, then
+   `HandleProtocolCmd` with the return value
+
+=== OnError without IOJob
+
+`NetComProtocol.OnError(pConnection, NULL, dError)` reports errors without an IO operation. The
+connection handles them itself, the return value is ignored.
+
+[cols="2,3"]
+|===
+| dError | Source
+
+| `NCCN_RCV_LIMIT_EXCEEDED`
+| `CheckRcvLimit`, followed by an abortive teardown
+
+| `NCCN_RCV_PAUSE_TIMEOUT`, `TLS_HANDSHAKE_TIMEOUT`
+| Supervisor timeouts, followed by an abortive teardown
+
+| `TLS_xxx` (e.g. `TLS_DECRYPT_ERROR`, `TLS_HANDSHAKE_FAILED`, `TLS_TRUNCATED`)
+| TLS layer, see `TLS-Architecture.adoc`
+
+| Listener errors
+| `StartListening`: `pConnection` = NULL
+|===
+
+=== Protocol Return Values (Protocol Commands)
+
+`NetComProtocol.OnError` returns a command code (only used when `pIOJob != NULL`):
+
+[cols="1,3"]
+|===
+| Code | Meaning
+
+| `PROT_CMD_NONE`       | Do nothing (e.g. temporary error)
+| `PROT_CMD_DISCONNECT` | `Disconnect(SD_BOTH)`
+| `PROT_CMD_CLOSE`      | `Close(TRUE)`
+| `PROT_CMD_DESTROY`    | `QueueDestroy` + `Close(TRUE)` (default of the base class)
+|===
+
+== Flow Control (Backpressure)
+
+=== Sending
+
+* `dSndQueuedIOJobs` counts all in-flight send IOJobs (failed ones are subtracted too)
+* `dSndHighWtrMrk` (default 1024 IOJobs): when the queue reaches this limit, `DoSndIOJob` sets
+  the flag `NCC_SND_QUEUE_HIGH`
+* `dSndLowWtrMrk` (default 512 IOJobs): once the queue has drained down to this mark,
+  `CheckSndQueueLow` calls `NetComProtocol.OnSendQueueLow` once
+* Typical use (SRPS): `ProcessData` pauses the source (`PauseReceive`) as soon as the queue of
+  the target reaches the high water mark; `OnSendQueueLow` of the target resumes it
+  (`ResumeReceive`). In measurements the number of IOJobs in use at the same time dropped from
+  117,000 to about 2,000.
+* `NCC_SND_PAUSED` is currently not set anywhere. `QueueSend` itself has no limit; a protocol
+  that produces faster than it can send must evaluate the water marks itself.
+
+WARNING: Unlimited queuing can destabilize the system. A run with more than 100,000 sends
+outstanding at the same time ended in a blue screen 0x133 (DPC_WATCHDOG_VIOLATION in
+`afd.sys`).
+
+=== Receiving
+
+* `PauseReceive`: no new WSARecv; the data stays in the TCP buffer, the zero window slows the
+  peer down. An outstanding receive is still processed.
+* `ResumeReceive`: end the pause, renew `LastTime`, post a receive (not after FIN or a local
+  `SD_RECEIVE`). Data already buffered is not passed to the protocol again.
+* `Disconnect` (except `SD_RECEIVE`) lifts a pause, `Close` ignores it.
+* Supervisor: no inactivity check during a pause, `dRcvPauseTimeout` instead.
+* `dMaxRcvBuffered` limits the unconsumed data (see IOJob Management).
+
+== Supervisor Thread
+
+The `NetComSupervisor` runs as a separate thread (flow: <<flow-supervisor>>) and monitors:
+
+[cols="2,1,3"]
+|===
+| Timeout | Default | Effect
+
+| `dInactivityTimeout`
+| 10 s
+| No IO activity (not during a pause): `Disconnect(SD_SEND)`, `QueueDestroy`,
+  `Close(TRUE)` – the latter not while a TLS close_notify is pending (then the peer's answer
+  or the TLS shutdown timeout ends the connection). 0 = no timeout. The test servers use
+  60 s.
+
+| `dHandshakeTimeout`
+| 15 s
+| First TLS handshake not finished (from `StartTime`, regardless of activity):
+  `OnHandshakeFailed` + `OnError(TLS_HANDSHAKE_TIMEOUT)`, abortive teardown
+
+| `dRcvPauseTimeout`
+| 60 s
+| Receive paused for longer: `OnError(NCCN_RCV_PAUSE_TIMEOUT)`, abortive teardown
+
+| `dTLSShutdownTimeout`
+| 5 s
+| No answer to our close_notify: abortive teardown
+|===
+
+* All connections except waiting acceptors are monitored (accepted server connections
+  included).
+* A busy connection (TryEnter fails) is checked in the next cycle.
+* Protocol callbacks run without the pool lock; the connection stays locked meanwhile.
+* **Destroy cleanup**: `NCC_QUEUE_DESTROY`, `dPendingIOJobs == 0` and `ReadyToDestroy?`
+* Cycle time: 250 ms (`dCycleTime`).
+
+Without a supervisor `LeaveConnection` in the worker destroys finished connections, but then
+there are no timeouts. For TLS the supervisor is therefore mandatory.
+
+== Locks and Threads
+
+=== Connection Lock (pCritSect)
+
+Every `NetComConnection` owns its own `CRITICAL_SECTION` (`CritSect`). All lock sites, however,
+use `pCritSect`: it points to the own CritSect or – for a connection created with `NewPartner` –
+to the one of the lock owner. `pCritSect` is set once in `Init` and does not change. Only `Init`
+and `Done` access the own `CritSect`.
+
+The worker thread holds the lock while it processes a completion. `Close`, `Disconnect`,
+`QueueDestroy`, `QueueSend`, `QueueReceive`, `PauseReceive` and `ResumeReceive` enter it
+recursively. So only one thread at a time runs through protocol and TLS code per connection.
+
+=== Partner Connections (NewPartner)
+
+`NetComConnection.NewPartner(pProtocol)` creates a connection that shares the CritSect of the
+caller (called with the lock held, e.g. in `OnAccepted`). Typical case: a proxy (SRPS) that
+opens a connection to the backend for every accepted connection. Both sides of a pair are then
+never processed by two workers at the same time; forwarding from A to B can no longer
+deadlock (before: worker 1 holds A and waits for B, worker 2 holds B and waits for A).
+
+The lock owner counts its partners (`dLockUsers`) and is destroyed only after the last
+partner; `FreeRessources` of a partner relieves it. Pairing itself (who belongs to whom) is the
+job of the protocol.
+
+=== Application Threads
+
+The engine can destroy a connection at any time and reuse the memory. A pointer stored outside
+the callbacks is therefore only usable together with the ID:
+
+[source,asm]
+----
+OCall Engine::NetComEngine.ConnectTo, pProtocol, addr RemoteAddr, addr LocalAddr
+mov pConnection, xax                        ; store pointer ...
+mov dConnectionId, edx                      ; ... and ID together
+
+; later, in an application thread:
+OCall Engine::NetComEngine.AcquireConnection, pConnection, dConnectionId
+.if eax != FALSE                            ; connection still exists and is locked
+  OCall pConnection::NetComConnection.QueueSend, pData, dSize
+  OCall Engine::NetComEngine.ReleaseConnection, pConnection
+.endif
+----
+
+`AcquireConnection` looks up the pointer in the ConnectionChain under the pool lock, compares
+the ID and locks the connection (TryEnter, retried while busy). From destruction on
+`dConnectionId` is 0, and `AcquireConnection` then fails. A pure handle model (only the ID
+instead of pointer + ID) is noted as an improvement.
+
+=== Lock Order
+
+* Blocking only connection → pool (e.g. worker in `OnAccepted` → `NewAcceptor` → pool).
+* Pool → connection only with `TryEnterCriticalSection`: `ConnectionsApply` (Close / Destroy /
+  Disconnect of all connections) releases the pool lock for busy connections and retries in
+  further passes (10 ms apart, at most `NCE_APPLY_MAX_PASSES`); the supervisor checks busy
+  connections in the next cycle.
+* No protocol callbacks under the pool lock.
+* Synthetic completions (`DISCONNECTED`, `CLOSED`) use `TryEnterCriticalSection` and are
+  re-posted while the connection is busy.
+
+== NetComEngine Methods (Overview)
+
+[cols="2,3"]
+|===
+| Method | Description
+
+| `Init(pOwner, pSupervisor, dAllocConnections, dAllocIOJobs, dIOJobBufferSize)`
+| Initialize the engine. Creates the IOCP, the pools and one worker thread per logical CPU
+  (the number of workers is not a parameter). `pSupervisor` = NULL → no supervisor.
+  `dIOJobBufferSize`: see Buffer Size.
+
+| `ConnectTo(pProtocol, pRemoteAddr, pLocalAddr)`
+| Initiate a new client connection (async ConnectEx). Returns xax = connection or NULL,
+  edx = connection ID.
+
+| `AcquireConnection(pConnection, dConnectionId)` / `ReleaseConnection(pConnection)`
+| For application threads: check and lock a connection, resp. release it (see Locks and
+  Threads).
+
+| `CreateConnection(pProtocol, pLockOwner)` / `NewConnection(pProtocol)`
+| Take a connection from the pool and initialize it; with a lock owner as partner
+  (`NetComConnection.NewPartner` calls `CreateConnection`).
+
+| `DiscardConnection(pConnection)`
+| Discard a connection without outstanding IO (e.g. `QueueConnect` failed): close the socket
+  directly, no synthetic completions, back to the pool.
+
+| `StartListening(dAcceptorCount, pProtocol)`
+| Start a server listener. Creates the socket, bind, `listen` (backlog `SOMAXCONN`) and
+  `dAcceptorCount` pre-posted AcceptEx acceptors. Returns an error if not a single acceptor
+  could be posted.
+
+| `StopListening`
+| Close all listener sockets. The LISTENER structures stay in `RetiredListeners` until `Done`,
+  because accept completions may still access them.
+
+| `ConnectionsDisconnect` / `ConnectionsDestroy` / `ConnectionsClose`
+| Disconnect all connections gracefully (each only once) / mark them for destruction / close
+  the sockets. Wrappers around `ConnectionsApply`.
+
+| `Done`
+| Shut the engine down: close listeners, `ConnectionsDisconnect`, wait 500 ms,
+  `ConnectionsDestroy`, `ConnectionsClose`, end the workers, end the supervisor,
+  free RetiredListeners and pools.
+|===
+
+== Interaction with TLS
+
+The TLS integration is described in a separate document:
+`Help/NetCom/EN/TLS-Architecture.adoc`
+
+Relevant touch points (the complete list of the methods each side calls is in
+`TLS-Architecture.adoc`, section "Layer Boundary NetCom / TLS Context"):
+
+* `NetComConnection.pTLSContext` → pointer to `TLS_Context` (or NULL for non-TLS)
+* `OnReceived` → `TLS_Context.ProcessReceived`: the TLS context processes the received data
+  (handshake, decryption, close_notify); it reads it with `ReadReceived`
+* `DeliverPlaintext` → plaintext in IOJobs of the `PlaintextChain`, calls `IsDataComplete?` /
+  `ProcessData`
+* `QueueSend` → with TLS, encrypt or hold back in the `PendingSendChain` depending on the state
+* `TLS_Context.SendData` → fragmentation, Encrypt per record, `QueueSendRaw`
+* `FlushPendingTLS` → send the held-back data encrypted after the handshake
+* `QueueSendRaw` → unencrypted send (non-TLS, encrypted records and SSPI tokens)
+* `ShutdownSend` → TCP FIN and `OnDisconnected` at the end of the TLS shutdown
+* `TLS_Context.ApplyConfig` → transfers the configuration from `TLS_Connection_Config` (called by `Admit` / `OnConnected`)
+* `NCC_TLS_SHUTDOWN_PENDING` → TLS shutdown life cycle (see TLS-Architecture.adoc)
+* FIN without close_notify → `OnDisconnected` with `TLS_TRUNCATED`
+* Half-close: after our close_notify the peer's data is delivered until its close_notify
+  (`TLS_Context.bCloseNotifyReceived`)
+
+== Related Documentation
+
+* `Help/NetCom/EN/TLS-Architecture.adoc` — TLS layer in detail
+* `Help/NetCom/EN/TLS-Schema.adoc` — developer schema (events, configuration, threading)
+* `Help/NetCom/EN/Roadmap.adoc` — planned changes, open items, how to make changes
+* `Help/NetCom/EN/CHANGELOG.adoc` — implemented changes
+* `Help/NetCom/EN/Proposals/` — design proposals for future features
+* `Help/NetCom/EN/API.adoc` — API reference
+* `Help/NetCom/DE/` — German version of all documents

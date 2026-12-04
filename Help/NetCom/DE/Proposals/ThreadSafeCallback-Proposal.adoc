@@ -1,0 +1,194 @@
+= NetCom Thread-Safe UI Callbacks — Designvorschlag
+:toc:
+:sectnums:
+:revdate: 2026-07-24
+
+== Problem
+
+Protocol-Callbacks werden aus IOCP Worker-Threads aufgerufen. Client-Applikationen
+die UI-Elemente aktualisieren müssen (Buttons, Status-Anzeigen, etc.) können das
+nicht direkt tun — UI-Controls dürfen nur aus dem UI-Thread angesprochen werden.
+
+Aktuell muss jeder Entwickler selbst `PostMessage` in seinen Protocol-Callbacks
+verwenden. Das ist fehleranfällig und redundant.
+
+== Vorgeschlagene Lösung: Framework-seitige PostMessage für Lifecycle-Events
+
+=== Konzept
+
+Das NetComProtocol-Objekt bekommt zwei optionale Felder:
+
+[source,asm]
+----
+; In NetComProtocol (Object-Definition):
+DefineVariable  hNotifyWnd,     HWND,   NULL           ;Optional: Fenster für UI-Notifications
+DefineVariable  dNotifyBaseMsg, DWORD,  WM_APP + 100   ;Basis-Message-ID
+----
+
+Wenn `hNotifyWnd != NULL`, postet das Framework nach jedem Lifecycle-Callback
+automatisch eine Windows-Message an dieses Fenster. Der Protocol-Callback im
+Worker-Thread wird weiterhin normal aufgerufen (für Business-Logik).
+
+=== Notification-Konstanten
+
+[source,asm]
+----
+CYCNP_CONNECTED          equ  0
+CYCNP_DISCONNECTED       equ  1
+CYCNP_CLOSED             equ  2
+CYCNP_HANDSHAKE_COMPLETE equ  3
+CYCNP_HANDSHAKE_FAILED   equ  4
+CYCNP_ERROR              equ  5
+----
+
+=== Message-Format
+
+[source]
+----
+Message:  dNotifyBaseMsg + CYCNP_xxx
+wParam:   pConnection (Pointer zur betroffenen Connection, nur zusammen mit der ID nutzbar,
+          siehe Einschränkungen)
+lParam:   Event-spezifisch (z.B. Error-Code bei CYCNP_ERROR)
+----
+
+=== Framework-Änderung im WorkerJob
+
+Nach jedem Lifecycle-Callback wird geprüft ob eine Notification gepostet werden soll:
+
+[source,asm]
+----
+; Beispiel nach OnDisconnected im COMPLETION_KEY_DISCONNECTED Handler:
+OCall [xdi].$Obj(NetComConnection).pProtocol::NetComProtocol.OnDisconnected, ...
+mov xsi, pEngine
+
+; === Framework UI-Notification (opt-in) ===
+mov xax, [xdi].$Obj(NetComConnection).pProtocol
+.if [xax].$Obj(NetComProtocol).hNotifyWnd != NULL
+  mov ecx, [xax].$Obj(NetComProtocol).dNotifyBaseMsg
+  add ecx, CYCNP_DISCONNECTED
+  invoke PostMessage, [xax].$Obj(NetComProtocol).hNotifyWnd, ecx, xdi, 0
+.endif
+----
+
+=== Betroffene Stellen im WorkerJob
+
+[cols="1,2"]
+|===
+| Event | Stelle
+
+| CYCNP_CONNECTED
+| Nach `OCall Protocol.OnConnected` in `OnConnected`
+
+| CYCNP_DISCONNECTED
+| Nach `OCall Protocol.OnDisconnected` im COMPLETION_KEY_DISCONNECTED Handler
+
+| CYCNP_CLOSED
+| Nach `OCall Protocol.OnClosed` im COMPLETION_KEY_CLOSED Handler
+
+| CYCNP_HANDSHAKE_COMPLETE
+| Nach `OCall Protocol.OnHandshakeComplete` in `ProcessHandshakeData`
+
+| CYCNP_HANDSHAKE_FAILED
+| Nach `OCall Protocol.OnHandshakeFailed` in `ProcessHandshakeData`
+
+| CYCNP_ERROR
+| Nach `OCall Protocol.OnError` in `OnError` (lParam = dError)
+|===
+
+=== Nutzung durch die Applikation
+
+==== Setup (einmalig)
+
+[source,asm]
+----
+; Im App.Init, nach Protocol-Initialisierung:
+m2m $ObjTmpl(MyProtocol).hNotifyWnd, [xsi].hWnd, xax
+; dNotifyBaseMsg bleibt bei Default (WM_APP + 100) oder wird angepasst
+----
+
+==== Message-Handler im Hauptfenster
+
+[source,asm]
+----
+VirtualEvent  OnNetComNotify, WM_APP + 100   ;CYCNP_CONNECTED
+VirtualEvent  OnNetComNotify, WM_APP + 101   ;CYCNP_DISCONNECTED
+VirtualEvent  OnNetComNotify, WM_APP + 102   ;CYCNP_CLOSED
+; ...
+
+Method MyApp.OnNetComNotify, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  ; wParam = pConnection: nur als Kennung vergleichen, NICHT dereferenzieren (siehe Einschränkungen)
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, TRUE
+  xor eax, eax
+MethodEnd
+----
+
+Oder alternativ mit separaten Handlern pro Event:
+
+[source,asm]
+----
+VirtualEvent  OnNetComConnected,    WM_APP + 100
+VirtualEvent  OnNetComDisconnected, WM_APP + 101
+VirtualEvent  OnNetComClosed,       WM_APP + 102
+
+Method MyApp.OnNetComConnected, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, FALSE    ;Disable (connected)
+  xor eax, eax
+MethodEnd
+
+Method MyApp.OnNetComDisconnected, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, TRUE     ;Enable (disconnected)
+  xor eax, eax
+MethodEnd
+----
+
+== Verhalten
+
+[cols="1,3"]
+|===
+| Szenario | Verhalten
+
+| `hNotifyWnd == NULL` (Default)
+| Kein PostMessage, kein Overhead. Server-Modus.
+
+| `hNotifyWnd` gesetzt
+| PostMessage nach jedem Lifecycle-Callback. Client-/GUI-Modus.
+
+| Fenster geschlossen
+| PostMessage schlägt still fehl (Windows ignoriert Messages an ungültige HWNDs)
+
+| Mehrere Connections
+| Jede Connection postet separat. wParam identifiziert die Connection.
+|===
+
+== Vorteile
+
+* **Zero-cost für Server:** hNotifyWnd = NULL ? kein PostMessage, kein Branch-Overhead
+  (nur ein Vergleich pro Callback)
+* **Kein PostMessage-Boilerplate in Protocol-Callbacks:** Entwickler schreibt nur den
+  Message-Handler im Hauptfenster
+* **Thread-safe by design:** PostMessage ist Windows-thread-safe
+* **Opt-in:** Bestehender Code funktioniert unverändert
+* **Erweiterbar:** Neue Events können hinzugefügt werden ohne bestehende Messages zu brechen
+
+== Einschränkungen
+
+* Data-Events (`ProcessData`, `IsDataComplete?`) werden NICHT per Message gepostet
+  (wäre zu hochfrequent und sinnlos für UI)
+* Der Protocol-Callback im Worker-Thread bleibt erhalten (für Connection-Cleanup,
+  QueueDestroy, Close etc.) — die Message ist eine zusätzliche Notification, kein Ersatz
+* *Korrektur 2026-11-29:* pConnection in wParam ist *nicht* gültig, wenn die Message verarbeitet
+  wird. Die Destruktion wartet nur auf die Zustellung von OnClosed im Worker, nicht auf den
+  UI-Thread: Danach kann der Supervisor die Connection jederzeit zerstören und den Speicher an
+  eine neue Verbindung vergeben (Review-Finding O17). Die Message muss deshalb die Verbindungs-ID
+  (`dConnectionId`) mitliefern, z.B. in lParam, und der UI-Thread darf die Connection nur über
+  `NetComEngine.AcquireConnection(pConnection, dConnectionId)` / `ReleaseConnection` verwenden.
+  Ereignisspezifische Werte (Fehlercode) brauchen dann einen anderen Weg. Mit dem vorgemerkten
+  Handle-Modell (O37: nur die ID statt Zeiger + ID) genügt die ID allein.
+
+== Status
+
+Noch nicht implementiert. Dokumentiert als Designvorschlag für zukünftige Version.
+Sinnvoll erst zusammen mit oder nach dem Handle-Modell (O37), siehe `../Roadmap.adoc`.

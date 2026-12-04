@@ -1,0 +1,137 @@
+= TLS_MultiCertProvider — Designvorschlag
+:author: ObjAsm
+:revdate: 2026-12-04
+:toc:
+
+== Status
+
+Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
+Die SNI-Infrastruktur (SslGetServerIdentity + GetServerCert mit pSNI/dSNILen) ist bereits
+implementiert und getestet. Seit O20 (Teil 1) bekommt `GetServerCert` eine geprüfte, klein
+geschriebene Kopie des SNI-Namens mit abschließender Null (oder NULL), und `FindCert` wählt unter
+allen Treffern aus (Gültigkeit, EKU, privater Schlüssel, spätestes `NotAfter`).
+
+NOTE: Seit dem CertProvider-Refactoring erbt `TLS_ServerCertProvider` von der gemeinsamen
+Basisklasse `TLS_CertProvider`. Ein `TLS_MultiCertProvider` bekommt daher `SetSearchCriteria`,
+`SetStoreName`, `SetStoreScope` und den Store-Lookup `FindCert` automatisch geerbt. Für die
+eigentliche Zertifikatssuche pro Hostname kann er `FindCert` wiederverwenden (Suchkriterien vor
+dem Aufruf per `SetSearchCriteria` setzen), statt `CertOpenStore`/`CertFindCertificateInStore`
+selbst aufzurufen. Das reduziert den Implementierungsaufwand gegenüber dem ursprünglichen Entwurf.
+
+== Motivation
+
+Der `TLS_DefaultServerCertProvider` ignoriert den SNI-Hostnamen und liefert immer dasselbe
+Zertifikat. Für Server die mehrere Domains mit unterschiedlichen Zertifikaten bedienen
+(Multi-vhost), wird ein Provider benötigt der anhand des SNI das passende Zertifikat auswählt.
+
+== Vorgeschlagenes Design
+
+=== Klassenstruktur
+
+----
+TLS_CertProvider (gemeinsame Basis: Suchkriterien + Store-Lookup FindCert)
+  └── TLS_ServerCertProvider (abstrakt: GetServerCert mit SNI)
+        ├── TLS_DefaultServerCertProvider (einzelnes Cert, ignoriert SNI)
+        └── TLS_MultiCertProvider (NEU: mehrere Certs, wählt per SNI)
+----
+
+=== Objekt-Definition
+
+[source,asm]
+----
+Object TLS_MultiCertProvider, TLS_MultiCertProviderID, TLS_ServerCertProvider
+  RedefineMethod    Init,               POINTER
+  RedefineMethod    Done
+  RedefineMethod    GetServerCert,      POINTER, DWORD   ; pSNIHostname, dSNILen
+
+  VirtualMethod     AddCert,            POINTER, POINTER ; pHostname (ANSI ZTC), pSearchValue
+  VirtualMethod     SetDefaultCert,     POINTER          ; pSearchValue (Fallback)
+  ; SetSearchCriteria, SetStoreName, SetStoreScope, FindCert und pStoreName: geerbt von
+  ; TLS_CertProvider (nicht neu definieren)
+
+  Embed CertMap,    SortedDataCollection                 ; Sortierte Map: Hostname → SearchValue
+  DefineVariable    pDefaultSearchValue, POINTER, NULL   ; Fallback wenn kein Match
+ObjectEnd
+----
+
+=== CertMap-Einträge
+
+[source,asm]
+----
+CERT_MAP_ENTRY struct
+  pHostname       POINTER   ?       ; Heap-kopierter ANSI-Hostname (owned, ZTC)
+  dHostnameLen    DWORD     ?       ; Länge ohne ZTC
+  pSearchValue    POINTER   ?       ; Pointer auf Search-String (z.B. Subject-Name)
+CERT_MAP_ENTRY ends
+----
+
+=== GetServerCert Logik
+
+----
+GetServerCert(pSNI, dSNILen):
+  if pSNI == NULL (kein oder ungültiges SNI):
+    → Default-Cert verwenden (pDefaultSearchValue)
+  else:
+    → CertMap iterieren, Hostname vergleichen (pSNI ist klein geschrieben und null-terminiert)
+    → Match gefunden → Cert aus Store laden mit diesem SearchValue
+    → Kein Match → Default-Cert verwenden
+
+  → SetSearchCriteria(SearchValue) + FindCert (geerbt: Store-Lookup und Auswahl nach
+    Gültigkeit, EKU, privatem Schlüssel und spätestem NotAfter)
+  → Return CERT_CONTEXT oder NULL
+----
+
+=== Anwendungsbeispiel
+
+[source,asm]
+----
+; In Protocol.Init:
+New TLS_MultiCertProvider
+.if xax != NULL
+  mov [xsi].pMultiProvider, xax
+  OCall xax::TLS_MultiCertProvider.Init, xsi
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.AddCert, \
+        $OfsCStr("www.domain-a.de"), $OfsCStr("Domain A Certificate")
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.AddCert, \
+        $OfsCStr("www.domain-b.de"), $OfsCStr("Domain B Certificate")
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.SetDefaultCert, \
+        $OfsCStr("Default Server Certificate")
+.endif
+
+; In Config:
+OCall pConfig::TLS_Connection_Config.SetServerCertProvider, [xsi].pMultiProvider
+----
+
+== Offene Design-Fragen
+
+=== A) Hostname-Vergleich: Exakt oder Wildcard?
+
+* *Exakt*: Nur `www.domain-a.de` matcht `www.domain-a.de`
+* *Wildcard*: `*.domain-a.de` matcht `foo.domain-a.de`, `bar.domain-a.de`
+
+Empfehlung: Erst exakt implementieren, Wildcard als spätere Erweiterung.
+
+=== B) Store-Typ: Einer für alle oder pro Eintrag?
+
+* *Einer für alle*: Alle Zertifikate im selben Store (z.B. "MY")
+* *Pro Eintrag*: Jeder CertMap-Eintrag referenziert eigenen Store
+
+Empfehlung: Einer für alle (wie TLS_DefaultServerCertProvider).
+
+=== C) Caching: Vorab laden oder bei jedem Handshake?
+
+* *Kein Cache*: Store öffnen → Cert suchen → schließen (bei jedem Handshake)
+* *Cache*: Certs einmal laden, im Speicher halten, bei Bedarf refreshen
+
+Empfehlung: Kein Cache für die erste Version. Optimierung bei Bedarf.
+
+== Abhängigkeiten
+
+* Benötigt: `SortedDataCollection` (bereits vorhanden)
+* Vergleich: `StrCompA` genügt, wenn die Hostnamen der CertMap klein geschrieben gespeichert
+  werden (die SNI-Kopie ist klein geschrieben)
+* SNI-Infrastruktur: Bereits implementiert (GetServerCert bekommt pSNI/dSNILen)
+* Der SNI-Name kommt vom Client (nicht vertrauenswürdig). Die TLS-Schicht prüft ihn und übergibt
+  eine Kopie, die nur während des Aufrufs gültig ist: nicht speichern, nur vergleichen.
+* `FindCert` wählt für jeden Eintrag unter allen Treffern aus. Die Subject-Suche bleibt ein
+  Teilstring-Treffer: Thumbprints als Suchwert sind eindeutig und daher vorzuziehen.

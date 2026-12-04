@@ -1,8 +1,23 @@
 ; ==================================================================================================
 ; Title:      NetComSupervisor.inc
 ; Author:     G. Friedrich
-; Version:    C.1.0
+; Version:    C.1.3
 ; Purpose:    ObjAsm support of NetComSupervisor objects.
+;             Version C.1.3, November 2026
+;               - Inactivity timeout: a TLS connection whose close_notify was just queued is not
+;                 closed abortively at once (the RST discarded the close_notify); it is destroyed
+;                 after the peer's answer, or the TLS shutdown timeout aborts it.
+;             Version C.1.2, November 2026
+;               - Destruction is decided by NetComConnection.ReadyToDestroy? under the connection
+;                 CritSect (re-check after TryEnter; a connection not closed yet is closed first).
+;               - Protocol callbacks (handshake/pause timeout) run without the pool lock.
+;               - Connection CritSects through pCritSect; connections before Init are skipped.
+;               - The connection ID is cleared under the pool lock before destruction.
+;             Version C.1.1, November 2026
+;               - Accepted (server) connections are supervised, only pending acceptors are skipped.
+;               - TLS handshake timeout (dHandshakeTimeout) for the initial handshake.
+;               - Receive pause timeout (dRcvPauseTimeout); no inactivity timeout while paused.
+;               - A busy connection is checked in the next cycle instead of restarting the traversal.
 ;             Version C.1.0, October 2017
 ;               - Initial release.
 ; ==================================================================================================
@@ -77,7 +92,7 @@ MethodEnd
 
 Method NetComSupervisor.WorkerJob, uses xbx xdi xsi
   local dConnectionTime:DWORD, dConnectionTimeSize:DWORD, TimeNow:FILETIME
-  local dDirection:DWORD
+  local dDirection:DWORD, pConn:POINTER
 
   SetObject xsi
   mov dConnectionTimeSize, sizeof dConnectionTime
@@ -110,21 +125,137 @@ Method NetComSupervisor.WorkerJob, uses xbx xdi xsi
 
       lea xbx, [xbx - offset $Obj(NetComConnection).ChainItem]  ;xbx -> NetComConnection
 
-      .ifBitClr [xbx].$Obj(NetComConnection).dFlags, NCC_QUEUE_ACCEPT or NCC_ACCEPTED
-        ;Skip acceptors
+      ;NetComConnectionPool.NewItem links a connection before its Init has set pCritSect
+      .if [xbx].$Obj(NetComConnection).pCritSect == NULL
+        jmp @@Next
+      .endif
 
-        invoke TryEnterCriticalSection, addr [xbx].$Obj(NetComConnection).CritSect
+      ;Skip only pending acceptors (AcceptEx posted, no peer connected yet). Accepted server
+      ;connections must be supervised like client connections (timeouts).
+      mov eax, [xbx].$Obj(NetComConnection).dFlags
+      and eax, NCC_QUEUE_ACCEPT or NCC_ACCEPTED
+      .if eax != NCC_QUEUE_ACCEPT
+
+        ;A busy connection is checked in the next cycle. Restarting the whole traversal here
+        ;can starve the supervisor (and the destruction below) under load.
+        invoke TryEnterCriticalSection, [xbx].$Obj(NetComConnection).pCritSect
         .if eax == FALSE
-          mov xcx, [xsi].pOwner
-          invoke LeaveCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
-          invoke Sleep, 10
-          jmp @@Retry
+          jmp @@Next
         .endif
 
-        ;Handle connection timeout
-        .if [xsi].dInactivityTimeout != 0                         ;0 means no timeout
+        ; === TLS Shutdown Timeout ===
+        .ifBitSet [xbx].$Obj(NetComConnection).dFlags, NCC_TLS_SHUTDOWN_PENDING
           .if ([xbx].$Obj(NetComConnection).LastTime.FILETIME.dwLowDateTime != 0 || \
-               [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwLowDateTime != 0)
+               [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwHighDateTime != 0)
+            invoke GetSystemTimeAsFileTime, addr TimeNow
+            mov eax, TimeNow.FILETIME.dwLowDateTime
+            sub eax, [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwLowDateTime
+            mov edx, TimeNow.FILETIME.dwHighDateTime
+            sbb edx, [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwHighDateTime
+            sub eax, [xsi].dTLSShutdownTimeout
+            sbb edx, 0
+            .if SDWORD ptr edx >= 0
+              ; Timeout expired - abortive close
+              BitClr [xbx].$Obj(NetComConnection).dFlags, NCC_TLS_SHUTDOWN_PENDING
+              OCall xbx::NetComConnection.QueueDestroy
+              OCall xbx::NetComConnection.Close, TRUE
+            .endif
+          .endif
+        .endif
+        ; === END TLS Shutdown Timeout ===
+
+        ; === TLS Handshake Timeout (initial handshake only) ===
+        ;The inactivity timeout does not catch a peer that trickles handshake bytes, because every
+        ;completion refreshes LastTime. This deadline runs from StartTime (set in Admit for server
+        ;connections and in OnConnected for client connections). Renegotiations and TLS 1.3
+        ;post-handshake messages are not affected (bHandshakeDone is TRUE then).
+        .if [xsi].dHandshakeTimeout != 0
+          mov xcx, [xbx].$Obj(NetComConnection).pTLSContext
+          .if xcx != NULL
+            .if [xcx].$Obj(TLS_Context).bHandshakeDone == FALSE
+              .ifBitClr [xbx].$Obj(NetComConnection).dFlags, NCC_CLOSED or NCC_QUEUE_DESTROY
+                .if ([xbx].$Obj(NetComConnection).StartTime.FILETIME.dwLowDateTime != 0 || \
+                     [xbx].$Obj(NetComConnection).StartTime.FILETIME.dwHighDateTime != 0)
+                  OCall [xbx].$Obj(NetComConnection).pTLSContext::TLS_Context.GetState
+                  .if eax == TLS_STATE_NONE || eax == TLS_STATE_HANDSHAKE
+                    invoke GetSystemTimeAsFileTime, addr TimeNow
+                    mov eax, TimeNow.FILETIME.dwLowDateTime
+                    sub eax, [xbx].$Obj(NetComConnection).StartTime.FILETIME.dwLowDateTime
+                    mov edx, TimeNow.FILETIME.dwHighDateTime
+                    sbb edx, [xbx].$Obj(NetComConnection).StartTime.FILETIME.dwHighDateTime
+                    sub eax, [xsi].dHandshakeTimeout
+                    sbb edx, 0
+                    .if SDWORD ptr edx >= 0
+                      ;Handshake deadline expired => notify the protocol and abort the connection.
+                      ;Protocol callbacks may not preserve xbx/xsi => reload them afterwards.
+                      mov pConn, xbx
+                      ;No protocol code under the pool lock: a callback waiting for another
+                      ;connection would block every worker that needs the pool. The connection
+                      ;stays locked, and only the supervisor destroys connections, so it stays
+                      ;valid and linked in the chain meanwhile.
+                      mov xcx, [xsi].pOwner
+                      invoke LeaveCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
+                      mov xbx, pConn
+                      OCall [xbx].$Obj(NetComConnection).pProtocol::NetComProtocol.OnHandshakeFailed, \
+                            xbx, TLS_HANDSHAKE_TIMEOUT
+                      mov xbx, pConn
+                      OCall [xbx].$Obj(NetComConnection).pProtocol::NetComProtocol.OnError, \
+                            xbx, NULL, TLS_HANDSHAKE_TIMEOUT
+                      SetObject xsi
+                      mov xcx, [xsi].pOwner
+                      invoke EnterCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
+                      mov xbx, pConn
+                      OCall xbx::NetComConnection.QueueDestroy
+                      OCall xbx::NetComConnection.Close, TRUE
+                    .endif
+                  .endif
+                .endif
+              .endif
+            .endif
+          .endif
+        .endif
+        ; === END TLS Handshake Timeout ===
+
+        ; === Receive Pause Timeout ===
+        ;A paused connection receives nothing, so LastTime is not refreshed and the inactivity
+        ;timeout does not apply. The pause itself is limited instead (PauseTime).
+        .ifBitSet [xbx].$Obj(NetComConnection).dFlags, NCC_RCV_PAUSED
+          .if [xsi].dRcvPauseTimeout != 0
+            .ifBitClr [xbx].$Obj(NetComConnection).dFlags, NCC_CLOSED or NCC_QUEUE_DESTROY
+              invoke GetSystemTimeAsFileTime, addr TimeNow
+              mov eax, TimeNow.FILETIME.dwLowDateTime
+              sub eax, [xbx].$Obj(NetComConnection).PauseTime.FILETIME.dwLowDateTime
+              mov edx, TimeNow.FILETIME.dwHighDateTime
+              sbb edx, [xbx].$Obj(NetComConnection).PauseTime.FILETIME.dwHighDateTime
+              sub eax, [xsi].dRcvPauseTimeout
+              sbb edx, 0
+              .if SDWORD ptr edx >= 0
+                ;Protocol callbacks may not preserve xbx/xsi => reload them afterwards
+                mov pConn, xbx
+                ;No protocol code under the pool lock (see the handshake timeout above)
+                mov xcx, [xsi].pOwner
+                invoke LeaveCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
+                mov xbx, pConn
+                OCall [xbx].$Obj(NetComConnection).pProtocol::NetComProtocol.OnError, \
+                      xbx, NULL, NCCN_RCV_PAUSE_TIMEOUT
+                SetObject xsi
+                mov xcx, [xsi].pOwner
+                invoke EnterCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
+                mov xbx, pConn
+                OCall xbx::NetComConnection.QueueDestroy
+                OCall xbx::NetComConnection.Close, TRUE
+              .endif
+            .endif
+          .endif
+        .endif
+        ; === END Receive Pause Timeout ===
+
+        ;Handle connection inactivity timeout (not while the receive is paused, see above)
+        mov eax, [xbx].$Obj(NetComConnection).dFlags
+        and eax, NCC_RCV_PAUSED
+        .if [xsi].dInactivityTimeout != 0 && eax == 0             ;0 means no timeout
+          .if ([xbx].$Obj(NetComConnection).LastTime.FILETIME.dwLowDateTime != 0 || \
+               [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwHighDateTime != 0)
             invoke GetSystemTimeAsFileTime, addr TimeNow
             mov eax, TimeNow.FILETIME.dwLowDateTime
             sub eax, [xbx].$Obj(NetComConnection).LastTime.FILETIME.dwLowDateTime
@@ -137,28 +268,37 @@ Method NetComSupervisor.WorkerJob, uses xbx xdi xsi
 ;              DbgConnection xbx, "Connection Timeout"
               OCall xbx::NetComConnection.Disconnect, SD_SEND
               OCall xbx::NetComConnection.QueueDestroy
-              OCall xbx::NetComConnection.Close, TRUE
+              ;A TLS close_notify was queued: an immediate abortive close would discard it. The
+              ;connection is destroyed after the peer's answer, or the TLS shutdown timeout
+              ;aborts it.
+              .ifBitClr [xbx].$Obj(NetComConnection).dFlags, NCC_TLS_SHUTDOWN_PENDING
+                OCall xbx::NetComConnection.Close, TRUE
+              .endif
             .endif
           .endif
         .endif
 
-        invoke LeaveCriticalSection, addr [xbx].$Obj(NetComConnection).CritSect
+        invoke LeaveCriticalSection, [xbx].$Obj(NetComConnection).pCritSect
       .endif
 
 
       ;If the connection is flagged for destruction, proceed ONLY if the
-      ;connection has no pending IOJobs
+      ;connection has no pending IOJobs AND all async completions have been delivered.
+      ;The unlocked tests are a cheap pre-filter, ReadyToDestroy? decides under the CritSect.
       .ifBitSet [xbx].$Obj(NetComConnection).dFlags, NCC_QUEUE_DESTROY
         .if [xbx].$Obj(NetComConnection).dPendingIOJobs == 0
-          invoke TryEnterCriticalSection, addr [xbx].$Obj(NetComConnection).CritSect
+          invoke TryEnterCriticalSection, [xbx].$Obj(NetComConnection).pCritSect
           .if eax == FALSE
-            mov xcx, [xsi].pOwner
-            invoke LeaveCriticalSection, addr [xcx].$Obj(NetComEngine).ConnectionPool.CritSect
-            invoke Sleep, 10
-            jmp @@Retry
+            jmp @@Next                                  ;Busy => destroy it in the next cycle
           .endif
-          OCall xbx::NetComConnection.FreeRessources    ;Socket is closed here
-          invoke LeaveCriticalSection, addr [xbx].$Obj(NetComConnection).CritSect
+          OCall xbx::NetComConnection.ReadyToDestroy?   ;Closes it first if necessary
+          .if eax == FALSE
+            invoke LeaveCriticalSection, [xbx].$Obj(NetComConnection).pCritSect
+            jmp @@Next
+          .endif
+          mov [xbx].$Obj(NetComConnection).dConnectionId, 0   ;AcquireConnection fails from now on
+          OCall xbx::NetComConnection.FreeRessources    ;Protocol data and IOJobs
+          invoke LeaveCriticalSection, [xbx].$Obj(NetComConnection).pCritSect
           OCall xbx::NetComConnection.Done
           mov xcx, [xsi].pOwner
           mov xdx, xbx

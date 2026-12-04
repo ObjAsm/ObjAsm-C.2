@@ -1,0 +1,260 @@
+= NetCom/TLS – Changelog
+:toc:
+:revdate: 2026-12-04
+
+Notable changes to NetCom and the TLS layer, newest first. Every entry is divided into Added,
+Changed, Fixed and Removed. The versions of the individual objects are in the `Version:` lines of
+their headers, details in their `Notes`. Planned changes: `Roadmap.adoc`. Identifiers `Oxx` refer
+to the findings of the code reviews (see `Roadmap.adoc`).
+
+New entries go under "Unreleased" first and get a date when they are merged. The German version
+(`../DE/CHANGELOG.adoc`) is maintained at the same time.
+
+== Unreleased
+
+=== Added
+
+* `TLS_Connection_Config.LockRead` / `UnlockRead`: shared read access to the config while other
+  threads may call its setters (see Fixed, O18). The lock is not recursive.
+  `TLS_Connection_Config.inc` C.2.3.
+* `TLS_CertProvider.IsCertUsable` (virtual: validity period and required EKU, can be redefined for
+  own criteria), `TLS_CertProvider.HasPrivateKey` and the field `pRequiredUsage` (ANSI OID, NULL =
+  no EKU filter); the constant `TLS_MAX_SNI_LENGTH` (253). `TLS_CertProvider.inc` C.2.1,
+  `TLS_ServerCertProvider.inc` C.2.1 (O20).
+* `TLS_Context.SendData` and `TLS_Context.ProcessReceived` (abstract, implemented by
+  `TLS_SChannelContext`): the data path of a TLS engine. `NetComConnection.ReadReceived` (received
+  data in receive order for the TLS context) and `NetComConnection.ShutdownSend` (TCP side of the
+  TLS shutdown). `TLS_Context.inc` C.2.8, `TLS_SChannelContext.inc` C.2.13,
+  `NetComConnection.inc` C.1.9, `NetCom.inc` C.1.3 (O40, O41).
+
+=== Changed
+
+* When a server requests a client certificate and the client has none (no
+  `TLS_ClientCertProvider`, or it returns none), the client goes on with the handshake without a
+  certificate and the server decides. Before, the client aborted with `TLS_CLIENT_CERT_REQUIRED`
+  resp. `TLS_CLIENT_CERT_NOT_PROVIDED`, also when the server requested the certificate only
+  optionally (`openssl s_server -verify`, IIS "accept client certificates", in nginx
+  `ssl_verify_client optional`). When the server requires a certificate, the handshake ends with
+  its alert (against OpenSSL: `SEC_E_ILLEGAL_MESSAGE`), or the server disconnects after the
+  handshake (SChannel servers such as the TLS Test server). `TLS_SChannelContext.inc` C.2.7 (O43).
+* When `ValidatePeer` rejects the peer's certificate, the context sends a fatal alert matching the
+  reason before it disconnects, e.g. `bad_certificate` (42), `handshake_failure` (40) without a
+  client certificate or `unknown_ca` (48). OpenSSL peers report the alert, SChannel peers
+  `SEC_E_ILLEGAL_MESSAGE` (in NetCom `TLS_DECRYPT_ERROR`); before, they saw a TCP FIN only
+  (`TLS_TRUNCATED`). Applications should not close abortively in `OnHandshakeFailed`
+  (`Close, TRUE`), the RST discards the alert; the TLS Test server now closes with
+  `Close, FALSE`. `TLS_SChannelContext.inc` C.2.8 (O45).
+* `TLS_Context.SetAllowedCipherSuites` copies the cipher suite array; the config no longer has to
+  keep it for the context. The config still has to outlive the validator and certificate
+  provider references. `TLS_Context.SetAllowedCipherSuites` and
+  `TLS_Connection_Config.SetCipherSuites` return `TLS_BUFFER_ALLOC_FAILED` if the copy cannot be
+  allocated (before: no return value). `TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc`
+  C.2.2, `TLS_SChannelContext.inc` C.2.9 (O6).
+* A send or receive error during the initial TLS handshake (e.g. the peer resets the connection)
+  is reported as a failed handshake too: `OnHandshakeFailed` with the WSA error code, before
+  `OnError`, like a FIN during the handshake (`TLS_TRUNCATED`). Before, only `OnError` was
+  called. `NetComConnection.inc` C.1.8 (O46).
+* `TLS_SChannelContext.TranslateError` returns the error texts in the character type of the build
+  (ANSI or WIDE); before, ANSI strings also in WIDE builds. `TLS_SChannelContext.inc` C.2.11 (O10).
+* `TLS_CertProvider.FindCert` checks every match instead of taking the first one. It accepts only
+  certificates that are valid now, have the required EKU and an accessible private key; of these,
+  the one with the latest `NotAfter` wins, e.g. the renewed one next to the old one.
+  `TLS_DefaultServerCertProvider` requires serverAuth, `TLS_DefaultClientCertProvider` clientAuth;
+  a certificate without EKU is valid for all uses. An expired server certificate, also when
+  selected by thumbprint, now makes the handshake fail on the server with
+  `TLS_SERVER_CERT_NOT_PROVIDED` instead of later in the certificate check of the client. The
+  thumbprint is the recommended search, the subject search remains a substring match.
+  `TLS_CertProvider.inc` C.2.1, `TLS_DefaultServerCertProvider.inc` C.2.1,
+  `TLS_DefaultClientCertProvider.inc` C.2.1 (O20).
+* `TLS_ServerCertProvider.GetServerCert` receives the SNI name as a checked lowercase copy with a
+  terminating zero. Invalid names (characters other than letters, digits, `-`, `_` and `.`, empty
+  labels or labels over 63 characters, more than 253 characters, a trailing dot) arrive as NULL,
+  like a missing SNI. Before, the pointer pointed unchecked and without a zero into the reassembly
+  buffer. Own providers compare with lowercase names. `TLS_ServerCertProvider.inc` C.2.1,
+  `TLS_SChannelContext.inc` C.2.12 (O20).
+* The TLS record handling moved from `NetComConnection` into the TLS context (O40, O41):
+  `TLS_SChannelContext.SendData` fragments and encrypts the application data and queues every
+  record with `QueueSendRaw` (before: `NetComConnection.QueueSendTLS` with its own copy of the
+  IOJob loop); `TLS_SChannelContext.ProcessReceived` contains the handshake and decrypt loops of
+  `NetComConnection.OnReceivedTLS`. NetCom no longer accesses the reassembly buffer of the
+  context; it keeps the IOJob handling, the delivery to the protocol (`DeliverPlaintext`,
+  `FlushPendingTLS`) and the TCP side of the shutdown. The behaviour is unchanged (tests:
+  truncation, half-close, mutual auth, client against server, renegotiation, garbage record,
+  throughput, SRPS). The NetCom code shrinks by about 1.3 KB (64 bit). Groundwork for further TLS
+  engines (OpenSSL proposal). `TLS_Context.inc` C.2.8, `TLS_SChannelContext.inc` C.2.13,
+  `NetComConnection.inc` C.1.9, `NetCom.inc` C.1.3.
+
+=== Fixed
+
+* A cipher suite restriction was dropped silently when `TLS_Connection_Config.SetCipherSuites`
+  could not allocate its copy: the handshake then used all SChannel default cipher suites (fail
+  open). Now the restriction is kept as "not available", and the handshake fails with
+  `TLS_BUFFER_ALLOC_FAILED` (`TLS_Context.inc` C.2.7, `TLS_Connection_Config.inc` C.2.2,
+  `TLS_SChannelContext.inc` C.2.9, O6).
+* A TLS record larger than the receive buffer (5 + 16384 + 2048 bytes, more than TLS allows) left
+  the connection stalled: ISC/ASC and `DecryptMessage` keep returning `SEC_E_INCOMPLETE_MESSAGE`
+  for it, until the handshake or inactivity timeout ended the connection. Now the handshake fails
+  at once with `TLS_RECORD_OVERFLOW` (111111146), after the handshake the connection ends with
+  `TLS_DECRYPT_ERROR`. Handshake messages that span several records (e.g. a large certificate
+  chain) are not affected: SChannel consumes complete records one by one.
+  `TLS_Context.inc` C.2.7, `TLS_SChannelContext.inc` C.2.9 (O4).
+* A server that rejected the ClientHello (e.g. `SEC_E_ALGORITHM_MISMATCH`: no common protocol
+  version or cipher suite) sent no alert, SChannel returns no alert token there. Now the context
+  sends a fatal alert in clear: `protocol_version` (70) if the client offers only protocols older
+  than allowed, otherwise `handshake_failure` (40). OpenSSL clients report the alert, SChannel
+  clients `SEC_E_ILLEGAL_MESSAGE` (80090326) in `OnHandshakeFailed`. `TLS_SChannelContext.inc`
+  C.2.10 (O46).
+* `NetComConnection.Close, FALSE` reset the connection instead of closing it gracefully:
+  `closesocket` aborts a TCP connection while an overlapped receive is pending, and NetCom
+  normally keeps one outstanding. The RST discarded data the peer had not read yet, e.g. a final
+  response or a TLS alert (O45). Now `Close, FALSE` shuts the send direction down first (FIN).
+  `NetComConnection.inc` C.1.8 (O46).
+* A shared `TLS_Connection_Config` was not thread safe: when the application called a setter
+  while a worker thread read the config in `ApplyConfig`, `ApplyConfig` could read freed memory
+  (`SetTargetName` and `SetCipherSuites` free the previous copy), and two concurrent setters could
+  free the same memory twice. Now an SRWLOCK protects the config: setters lock exclusively,
+  `ApplyConfig` locks shared and copies all values in a consistent state. A change applies to all
+  connections set up afterwards. A load test with several setter and reader threads found missing
+  and wrong values and crashes (heap corruption, access violation) before, no errors after.
+  `TLS_Connection_Config.inc` C.2.3, `TLS_SChannelContext.inc` C.2.11 (O18).
+* `TLS_CertProvider.FindCert` accessed address 0 in a serial number search without a search value
+  (`SetSearchCriteria, TLS_SEARCH_BY_SERIAL, NULL`). Without a search value it now returns NULL.
+  `TLS_CertProvider.inc` C.2.1 (O20).
+
+* Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
+  SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records
+  are detected now (`TLS_Context.ClassifyHandshakeData`), and the connection ends with `OnError` +
+  `TLS_RENEGOTIATION_DATA_LOST` (111111145) instead of a gap in the data stream.
+  `TLS_Context.inc` C.2.6, `NetComConnection.inc` C.1.7, `TLS_SChannelContext.inc` C.2.8 (O42).
+* `TLS_SChannelContext.GetNegotiatedProtocol` always returned 0; now it returns the protocol of the
+  last handshake (`SP_PROT_xxx`). `TLS_SChannelContext.inc` C.2.8.
+* When the peer closed first with close_notify, `TLS_SChannelContext.Shutdown` did not answer with
+  its own close_notify but with a renegotiation request (server: HelloRequest, client:
+  ClientHello): `ApplyControlToken(SCHANNEL_SHUTDOWN)` was skipped in this case.
+  `TLS_SChannelContext.inc` C.2.6 (O7).
+* A TLS record that could not be encrypted or queued completely (send error, out of memory) left
+  the connection open with a broken record sequence: the peer cannot decrypt the following
+  records. An encryption error was only reported, a partly queued record counted as sent. Now the
+  context goes to `TLS_STATE_ERROR` and the connection is aborted (`QueueDestroy` +
+  `Close, TRUE`; with an encryption error `OnError` with `TLS_ENCRYPT_ERROR` first); `QueueSend`
+  counts only the plaintext of completely queued records. `TLS_SChannelContext.inc` C.2.13 (O40).
+* 32-bit DEBUG builds of NetCom applications did not assemble: the debug macros
+  `DbgOutSockMessage`, `DbgOutComAddrIPV4`, `DbgNetComAddrIPV4` and `DbgConnection` (used by
+  `DbgSockError`, `DbgOnSockError` and `DbgCheckSockReturn`) used 64-bit registers. They are
+  bitness neutral now; the WSA error message no longer shows a stray "t" after the error code
+  ("10054t"), and `DbgConnection` shows the values now (its format specifiers did not use the
+  trigger character of `WriteF`). `NetCom.inc` C.1.4 (O47).
+* In 32-bit builds the local and remote address of connections accepted by a server
+  (`NetComConnection.LocalAddr`, `RemoteAddr`) were wrong: `OnAccepted` copied them directly
+  from the `AcceptEx` buffer. Its layout is not documented; 32-bit processes on 64-bit Windows
+  get `TRANSPORT_ADDRESS` structures there instead of `sockaddr`. `OnAccepted` reads the
+  addresses with `GetAcceptExSockaddrs` now. `NetComConnection.inc` C.1.10, `NetCom.inc` C.1.4
+  (prototype) (O51).
+* Test programs: the Core Test server crashed in 32-bit builds under load (access violation in
+  `LeaveCriticalSection`). Its `IsDataComplete?` had one parameter instead of the two of
+  `NetComProtocol.IsDataComplete?`; in 32 bit (stdcall) the method then removes too few bytes
+  from the stack. A protocol that redefines a method must declare all parameters of the base
+  method. The TLS Test client sent the SNI "l" instead of the host name in WIDE builds (the host
+  name buffer was ANSI), so the server name check failed (`CERT_E_CN_NO_MATCH`). The TLS Test
+  programs and the Core Test server can be built as 32 bit again (error A2166) (O48, O49, O50).
+* Test programs: the Core Test and Stress Test servers set the inactivity timeout of their
+  supervisor to 60 s (the value of the Core Test client). Since O12 the supervisor checks server
+  connections too, so they were closed after the default of 10 s without traffic.
+
+=== Removed
+
+* `TLS_Connection_Config.GetTargetName` and `GetCipherSuites`: they handed out pointers to memory
+  that a setter of another thread may free. Own code reads `pTargetName` resp. `pCipherSuites` /
+  `dCipherSuiteCount` between `LockRead` and `UnlockRead` and copies what it needs.
+  `TLS_Connection_Config.inc` C.2.3 (O18).
+* `TLS_Connection_Config.bValidatorIsSet` (set, never read). `TLS_Connection_Config.inc` C.2.3
+  (O10).
+* `NetComConnection.QueueSendTLS` and `NetComConnection.OnReceivedTLS` (internal, replaced by
+  `TLS_Context.SendData` / `ProcessReceived`); the fields `pReassemblyBuffer`,
+  `dReassemblyCapacity`, `dReassemblyUsed` and `pDeferredExtra` of `TLS_Context` (now in
+  `TLS_SChannelContext`) and `TLS_Context.dMaxMessageSize` (`TLS_SChannelContext` uses
+  `StreamSizes.cbMaximumMessage`). `TLS_Context.inc` C.2.8, `NetComConnection.inc` C.1.9
+  (O40, O41).
+
+== 2026-11-30 – NetCom rework and TLS layer
+
+First entry. It summarises the state compared to NetCom C.1.0.
+
+=== Object versions
+
+[cols="2,1,1"]
+|===
+| File | Before | Now
+
+| `NetCom.inc` | C.1.0 | C.1.2
+| `NetComConnection.inc` | C.1.0 | C.1.6
+| `NetComEngine.inc` | C.1.0 | C.1.2
+| `NetComProtocol.inc` | C.1.0 | C.1.4
+| `NetComSupervisor.inc` | C.1.0 | C.1.3
+| `TLS_Context.inc` | new | C.2.5
+| `TLS_SChannelContext.inc` | new | C.2.5
+| `TLS_Connection_Config.inc` | new | C.2.1
+| `TLS_CertValidator.inc` | new | C.2.1
+| `TLS_DefaultCertValidator.inc` | new | C.2.0
+| `TLS_CertProvider.inc`, `TLS_ClientCertProvider.inc`, `TLS_ServerCertProvider.inc` | new | C.2.0
+| `TLS_DefaultClientCertProvider.inc`, `TLS_DefaultServerCertProvider.inc` | new | C.2.0
+| `Code/Inc/Windows/sspi.inc`, `schannel.inc` | new | –
+|===
+
+=== Added
+
+* TLS layer based on SChannel/SSPI: `TLS_Context` (abstract) and `TLS_SChannelContext` with client
+  and server handshake, Encrypt/Decrypt, renegotiation and TLS 1.3 post-handshake messages,
+  close_notify shutdown with half-close and server-side SNI.
+* `TLS_Connection_Config`: shareable configuration (target name, protocols, cipher suites,
+  validator, certificate providers, server name check, mutual auth); own library.
+* `TLS_CertValidator` and `TLS_DefaultCertValidator` (chain, trust, EKU, host name; fail closed)
+  with `ValidateEx` / `ValidateClientEx` for own validators.
+* `TLS_CertProvider` with `TLS_ClientCertProvider` / `TLS_ServerCertProvider` and the store based
+  default providers.
+* Mutual authentication: the server requests a client certificate, the client supplies it through
+  its provider.
+* `NetComProtocol`: callbacks `OnConfigureTLS`, `OnHandshakeComplete`, `OnHandshakeFailed` and
+  `OnSendQueueLow`.
+* `NetComConnection`: TLS data paths (receiving through a reassembly buffer, `PlaintextChain`,
+  `PendingSendChain`). Application data is never sent in clear; data queued during the handshake
+  goes out encrypted afterwards.
+* Connection life cycle: unique connection IDs, `AcquireConnection` / `ReleaseConnection` for
+  application threads, partner connections sharing one lock (`NewPartner`, `CreateConnection`),
+  `DiscardConnection`.
+* Flow control: send water marks with `OnSendQueueLow`, `PauseReceive` / `ResumeReceive`, receive
+  limit `dMaxRcvBuffered`.
+* `NetComSupervisor`: timeouts for the handshake, the receive pause and the TLS shutdown.
+* Includes `sspi.inc` and `schannel.inc` plus additions to `wincrypt.inc` (A and W).
+* Test programs TLS Test server and client: settings dialog (stored in `<exe>.ini`), certificate
+  scripts and an example of an own validator (`TestClientValidator`).
+* Documentation in DE and EN: API, NetCom architecture, TLS architecture, TLS schema, proposals,
+  roadmap and this changelog.
+
+=== Changed
+
+* NetCom contains no code of the TLS classes any more (O38): `NetCom.inc` includes `TLS_Context`
+  only as a definition; `NetCom.lib` and applications without TLS contain no TLS code. TLS
+  applications load `TLS_Context` before `NetCom` (error message on the wrong order).
+* `TLS_Context.ApplyConfig` transfers the `TLS_Connection_Config` (O39); NetCom no longer knows
+  this object.
+* Connection life cycle reworked (O17, O21, O25 to O30): `ReadyToDestroy?` also works without a
+  supervisor, synthetic DISCONNECTED/CLOSED completions are delivered exactly once and in order,
+  `Close`, `Disconnect` and `QueueDestroy` run under the connection lock, closed listeners are
+  freed only in `NetComEngine.Done`, after the workers and the supervisor have stopped.
+* Receiving without TLS: the next receive is queued only after `IsDataComplete?` /
+  `ProcessData`, processing stops at the first IOJob that is not completed yet (O24).
+* Small Reverse Proxy Server: uses the `NetComSupervisor` (`SRPS_Supervisor.inc` removed),
+  partner connections sharing one lock, send backpressure and 16 KB IOJobs.
+* Core Test and Stress Test adapted to the reworked NetCom.
+
+=== Fixed
+
+* `NetComSupervisor` excluded all server-side connections from the inactivity timeout (O12).
+* `QueueConnect` / `QueueAccept` evaluated the BOOL result of `ConnectEx` / `AcceptEx` as an error
+  code (O22).
+* On `ERROR_BAD_PROTOCOL` / `ERROR_USER_QUIT`, `OnReceived` freed an IOJob that was still linked in
+  the `RcvIOJobChain` (double free, O23).
+* SRPS: deadlocks and livelocks with traffic in both directions (O32, O33), MessageBox in the
+  worker thread on errors without an IOJob (O34), unbounded send queues (O35).
+* The Core and Stress test servers listen on port 25773 again, which their clients use.

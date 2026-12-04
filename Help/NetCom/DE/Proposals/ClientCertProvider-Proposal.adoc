@@ -1,0 +1,210 @@
+= TLS_DefaultClientCertProvider — Designvorschlag
+:author: ObjAsm
+:revdate: 2026-12-02
+:toc:
+
+== Status
+
+Variante A (`TLS_DefaultClientCertProvider`, Store-basiert) ist **implementiert**.
+Variante B (`TLS_UIClientCertProvider`, Dialog-basiert) ist noch nicht implementiert.
+
+Vorhandene Infrastruktur:
+
+* `TLS_ClientCertProvider` Basisklasse mit abstrakter `GetClientCert`-Methode
+* `SEC_I_INCOMPLETE_CREDENTIALS`-Handling in `ProcessHandshakeData` (Client-Pfad)
+* Inline `AcquireCredentialsHandle` mit Client-Cert im Continuation-Pfad
+
+NOTE: Stand 2026-12-02 (`TLS_SChannelContext` C.2.7, O43): Ohne Provider oder ohne Zertifikat
+setzt der Client den Handshake ohne Zertifikat fort, statt mit `TLS_CLIENT_CERT_REQUIRED` bzw.
+`TLS_CLIENT_CERT_NOT_PROVIDED` abzubrechen.
+
+WICHTIG: Seit dem CertProvider-Refactoring erben `TLS_ClientCertProvider` und
+`TLS_ServerCertProvider` von der gemeinsamen Basisklasse `TLS_CertProvider`. Diese stellt die
+Suchkonfiguration (`SetSearchCriteria`, `SetStoreName`, `SetStoreScope`) und den Store-Lookup
+(`FindCert`) bereit. Die konkrete `TLS_DefaultClientCertProvider`-Implementierung enthält daher
+nur noch `GetClientCert`, das `ACall xsi.FindCert` aufruft (Store-Scope-Default: CurrentUser).
+
+== Motivation
+
+Wenn ein TLS-Server Mutual Authentication (Client-Zertifikat) anfordert, ruft
+das Framework `TLS_ClientCertProvider.GetClientCert` auf. Ohne Provider (oder ohne Zertifikat)
+setzt der Client den Handshake seit C.2.7 ohne Zertifikat fort; verlangt der Server eines,
+scheitert der Handshake.
+
+Zwei typische Szenarien:
+
+1. *Automatisch*: Client-Zertifikat ist bekannt (z.B. aus Config oder fest im Code)
+2. *Interaktiv*: Benutzer soll aus einer Liste von Zertifikaten wählen (UI-Dialog)
+
+== Vorschlag: Zwei Implementierungen
+
+=== Variante A: TLS_DefaultClientCertProvider (Store-basiert, automatisch)
+
+Analog zum `TLS_DefaultServerCertProvider` — sucht ein Zertifikat im Windows
+Certificate Store anhand von Subject, Thumbprint oder Serial Number.
+
+Die tatsächlich implementierte Definition ist schlank, da Suchkonfiguration und Lookup von
+`TLS_CertProvider` geerbt werden:
+
+[source,asm]
+----
+Object TLS_DefaultClientCertProvider, TLS_DefaultClientCertProviderID, TLS_ClientCertProvider
+  RedefineMethod    GetClientCert                       ; Return: xax → CERT_CONTEXT oder NULL
+ObjectEnd
+
+Method TLS_DefaultClientCertProvider.GetClientCert, uses xsi
+  SetObject xsi
+  ACall xsi.FindCert                                    ; Store-Scope-Default: CurrentUser
+MethodEnd
+----
+
+`SetSearchCriteria`, `SetStoreName`, `SetStoreScope` und `FindCert` werden von `TLS_CertProvider`
+geerbt. Der Store-Scope-Default (CurrentUser) wird im Basis-`Init` gesetzt; er kann per
+`SetStoreScope` überschrieben werden. Der Unterschied zum `TLS_DefaultServerCertProvider` ist
+lediglich dieser Default (Server: LocalMachine, gesetzt in dessen eigenem `Init`).
+
+=== Variante B: TLS_UIClientCertProvider (Dialog-basiert, interaktiv)
+
+Zeigt dem Benutzer einen Windows-Zertifikatsauswahl-Dialog.
+
+[source,asm]
+----
+Object TLS_UIClientCertProvider, TLS_UIClientCertProviderID, TLS_ClientCertProvider
+  RedefineMethod    Init,               POINTER
+  RedefineMethod    GetClientCert                       ; Return: xax → CERT_CONTEXT oder NULL
+
+  DefineVariable    hParentWnd,         HWND,     NULL  ; Owner-Fenster für Dialog
+  DefineVariable    pStoreName,         POINTER,  NULL  ; Store (default "MY")
+ObjectEnd
+----
+
+Implementierung mittels `CryptUIDlgSelectCertificateFromStore`:
+
+[source,asm]
+----
+Method TLS_UIClientCertProvider.GetClientCert, uses xbx xsi
+  local hStore:HANDLE
+  SetObject xsi
+
+  ; Store öffnen (CurrentUser\MY)
+  invoke CertOpenStore, CERT_STORE_PROV_SYSTEM, 0, 0, \
+                        CERT_SYSTEM_STORE_CURRENT_USER, [xsi].pStoreName
+  .if xax == NULL
+    xor eax, eax
+    ExitMethod
+  .endif
+  mov hStore, xax
+
+  ; Dialog anzeigen — Benutzer wählt Zertifikat
+  invoke CryptUIDlgSelectCertificateFromStore, \
+         hStore, \                    ; hCertStore
+         [xsi].hParentWnd, \          ; hwnd (Owner, kann NULL sein)
+         NULL, \                      ; pwszTitle (NULL = Default-Titel)
+         NULL, \                      ; pwszDisplayString (NULL = Default)
+         0, \                         ; dwDontUseColumn (0 = alle Spalten)
+         0, \                         ; dwFlags
+         NULL                         ; pvReserved
+  mov xbx, xax                        ; xbx = gewähltes CERT_CONTEXT oder NULL
+
+  invoke CertCloseStore, hStore, 0
+  mov xax, xbx
+MethodEnd
+----
+
+NOTE: `pStoreName` wird von `TLS_CertProvider` geerbt; eine echte Implementierung definiert es
+nicht neu.
+
+== Threading-Problem bei Variante B
+
+WICHTIG: `GetClientCert` wird aus dem *IOCP Worker-Thread* aufgerufen
+(innerhalb von `ProcessHandshakeData`). Ein modaler UI-Dialog aus dem Worker-Thread
+ist problematisch:
+
+* Der Dialog blockiert den Worker-Thread
+* Bei nur einem Worker → Deadlock (keine anderen Completions werden verarbeitet)
+* UI-Dialoge sollten nur im UI-Thread angezeigt werden
+
+=== Lösungsansätze
+
+*Option 1: SendMessage an UI-Thread*
+
+[source,asm]
+----
+Method TLS_UIClientCertProvider.GetClientCert, uses xsi
+  SetObject xsi
+  ; Dialog im UI-Thread ausführen via SendMessage (blockiert bis Antwort kommt)
+  invoke SendMessage, [xsi].hParentWnd, WM_USER_SELECT_CERT, 0, 0
+  ; Return in xax: CERT_CONTEXT oder NULL (UI-Thread hat Dialog gezeigt)
+MethodEnd
+----
+
+Der UI-Thread-Handler öffnet den Dialog und gibt das Ergebnis zurück.
+`SendMessage` blockiert den Worker-Thread bis der UI-Thread antwortet — das ist OK
+weil der Dialog schnell sein sollte, aber nicht ideal bei vielen Connections.
+
+*Option 2: Nur Variante A implementieren (automatisch, kein Dialog)*
+
+Für die meisten Anwendungsfälle reicht ein vorkonfiguriertes Client-Zertifikat.
+Der Dialog-Ansatz ist ein Edge-Case (interaktive Anwendungen mit Smartcard etc.).
+
+== Empfehlung für erste Implementierung
+
+Nur *Variante A* (automatisch, Store-basiert) implementieren:
+
+* Code ist fast identisch zum `TLS_DefaultServerCertProvider`
+* Keine Threading-Probleme
+* Deckt 95% der Anwendungsfälle ab (VPN-Clients, API-Clients mit festem Cert)
+* Variante B kann später als separate Klasse ergänzt werden
+
+== Anwendung
+
+[source,asm]
+----
+; Client-Cert-Provider erstellen und konfigurieren
+New TLS_DefaultClientCertProvider
+.if xax != NULL
+  mov [xsi].pClientCertProv, xax
+  OCall xax::TLS_DefaultClientCertProvider.Init, xsi
+  OCall [xsi].pClientCertProv::TLS_DefaultClientCertProvider.SetSearchCriteria, \
+        TLS_SEARCH_BY_SUBJECT, $OfsCStr("My Client Certificate")
+.endif
+
+; In der TLS Config setzen
+OCall pConfig::TLS_Connection_Config.SetClientCertProvider, [xsi].pClientCertProv
+----
+
+Wenn der Server Mutual Auth anfordert (`SEC_I_INCOMPLETE_CREDENTIALS`), ruft das
+Framework automatisch `GetClientCert` auf und wiederholt den Handshake mit dem
+Client-Zertifikat. Liefert er keins, geht der Handshake ohne Zertifikat weiter.
+
+== Benötigte Library (nur Variante B)
+
+[source,asm]
+----
+% includelib &LibPath&Windows\Cryptui.lib    ; CryptUIDlgSelectCertificateFromStore
+----
+
+Variante A benötigt nur `Crypt32.lib` (bereits gelinkt).
+
+== Zusammenfassung
+
+[cols="1,2,2"]
+|===
+| Aspekt | Variante A (automatisch) | Variante B (Dialog)
+
+| Aufwand
+| Implementiert (nur GetClientCert; Rest von TLS_CertProvider geerbt)
+| Gering, aber Threading-Problem
+
+| Threading
+| Kein Problem
+| Worker-Thread blockiert oder SendMessage nötig
+
+| Anwendungsfall
+| API-Clients, Dienste, Headless
+| Interaktive Desktop-Apps, Smartcard
+
+| Empfehlung
+| Erste Implementierung
+| Später als optionale Erweiterung
+|===

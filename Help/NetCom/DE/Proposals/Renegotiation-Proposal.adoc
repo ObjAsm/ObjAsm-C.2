@@ -1,0 +1,244 @@
+= TLS Renegotiation Handling (SEC_I_RENEGOTIATE) — Designvorschlag
+:author: ObjAsm
+:revdate: 2026-12-04
+:toc:
+
+== Status
+
+Implementiert und getestet (2026-07-31). Der `.elseif TLS_STATE_HANDSHAKE`-Branch
+in `OnReceivedTLS` erkennt die Renegotiation und ruft `ProcessHandshakeData` sofort auf.
+
+NOTE: Nachtrag 2026-10-12 – die Implementierung weicht in zwei Punkten von diesem Vorschlag ab:
+`OnHandshakeComplete` wird nach einer Renegotiation *nicht* erneut aufgerufen (nur beim ersten
+Handshake, Flag `bHandshakeDone`), und `SEC_I_RENEGOTIATE` tritt auch bei TLS 1.3 auf
+(Post-Handshake-Nachrichten wie NewSessionTicket/KeyUpdate), nicht nur bei TLS 1.2.
+Maßgeblich ist `Help/NetCom/DE/TLS-Architecture.adoc`.
+
+NOTE: Stand 2026-11-30: Die Abschnitte „Aktueller Stand im Code“ und „Vorgeschlagene Lösung“
+beschreiben den Code vom Juli 2026. `OnReceivedTLS` ist seitdem umgebaut: Die Decrypt-Schleife
+ruft im Zweig `TLS_STATE_HANDSHAKE` sofort `ProcessHandshakeData` auf, auch mit 0 Byte Eingabe
+(TLS 1.2: erzeugt unseren ClientHello). Nicht umgesetzt ist die optionale Ablehnung von
+Renegotiation (`bAllowRenegotiation`, `TLS_RENEGOTIATION_REJECTED`), siehe `../Roadmap.adoc`.
+
+NOTE: Stand 2026-12-02: Die vom Server angestoßene Renegotiation (`openssl s_server`, Befehle
+`r` und `R` mit Client-Zertifikat) ist im Client erneut getestet und funktioniert. Nutzdaten, die
+die Gegenstelle während der Renegotiation sendet, kann SChannel nicht liefern; sie beenden die
+Verbindung mit `TLS_RENEGOTIATION_DATA_LOST` (O42, `../TLS-Architecture.adoc`). Einen HelloRequest
+zu ignorieren ist mit SChannel nicht möglich: Nach `SEC_I_RENEGOTIATE` liefert `DecryptMessage`
+nur noch `SEC_E_CONTEXT_EXPIRED`, solange ISC den Handshake nicht führt. Eine Ablehnung
+(`bAllowRenegotiation`) kann die Verbindung deshalb nur beenden.
+
+NOTE: Stand 2026-12-04: Die Empfangs-Zustandsmaschine liegt nicht mehr in
+`NetComConnection.OnReceivedTLS`, sondern in `TLS_SChannelContext.ProcessReceived` (O41); die
+Behandlung der Renegotiation ist unverändert. Eine Ablehnung würde deshalb dort und in
+`TLS_Connection_Config` umgesetzt, NetCom bleibt unberührt.
+
+== Hintergrund
+
+=== Was ist Renegotiation?
+
+TLS 1.2 erlaubt es beiden Seiten, mitten in einer aktiven Session einen neuen
+Handshake zu initiieren (z.B. um Cipher zu wechseln oder ein Client-Zertifikat
+nachzufordern). Dies geschieht durch ein HelloRequest (Server→Client) oder
+einen neuen ClientHello (Client→Server).
+
+=== TLS 1.3: Keine Renegotiation
+
+TLS 1.3 hat Renegotiation *komplett entfernt*. Stattdessen:
+
+* *Post-Handshake Authentication*: Server kann Client-Cert nachfordern
+* *Key Update*: Cipher-Schlüssel werden rotiert (kein neuer Handshake)
+
+Da wir TLS 1.2 + 1.3 unterstützen, betrifft Renegotiation nur TLS 1.2 Verbindungen.
+
+=== Wann tritt SEC_I_RENEGOTIATE auf?
+
+`DecryptMessage` gibt `SEC_I_RENEGOTIATE` zurück wenn:
+
+* Der Peer einen HelloRequest (Server) oder ClientHello (Client) gesendet hat
+* Die Renegotiation-Daten in den Decrypt-Output-Buffern stehen
+* Der aktuelle Security-Context bleibt gültig bis der neue Handshake abgeschlossen ist
+
+== Aktueller Stand im Code
+
+=== Decrypt (TLS_SChannelContext)
+
+[source,asm]
+----
+.elseif dStatus == SEC_I_RENEGOTIATE
+  ; State → TLS_STATE_HANDSHAKE
+  ; pPlaintext = NULL, dPlaintextSize = 0
+  ; SECBUFFER_EXTRA → in Reassembly-Buffer verschieben
+  ; Return OBJ_OK
+----
+
+Das funktioniert korrekt: Der State wird auf HANDSHAKE gesetzt und EXTRA-Daten
+(die Renegotiation-Handshake-Bytes) werden im Reassembly-Buffer behalten.
+
+=== OnReceivedTLS (NetComConnection) — Das Problem
+
+Nach `Decrypt` mit Plaintext=NULL prüft `OnReceivedTLS`:
+
+[source,asm]
+----
+.else
+  ; No plaintext yet - check if peer sent close_notify
+  OCall pTLSCtx::TLS_Context.GetState
+  .if eax == TLS_STATE_SHUTDOWN
+    ; ... Shutdown-Handling ...
+  .endif
+  ; KEIN Handling für TLS_STATE_HANDSHAKE (Renegotiation)!
+.endif
+----
+
+Der Renegotiation-Fall wird nicht erkannt. Die Daten bleiben im Reassembly-Buffer.
+Erst wenn der *nächste* WSARecv-Completion eintrifft, geht `OnReceivedTLS` in den
+`TLS_STATE_HANDSHAKE`-Branch und ruft `ProcessHandshakeData` auf.
+
+=== Problem: Was wenn keine neuen Daten kommen?
+
+Falls der Peer nach dem HelloRequest auf unsere Antwort wartet (und selbst nichts
+mehr sendet), kommt kein neuer WSARecv-Completion. Die Renegotiation-Daten im
+Reassembly-Buffer werden nie verarbeitet → Deadlock.
+
+== Vorgeschlagene Lösung
+
+=== Sofortige Verarbeitung bei Renegotiation
+
+Im "No plaintext"-Branch den `TLS_STATE_HANDSHAKE`-Fall erkennen und sofort
+`ProcessHandshakeData` aufrufen:
+
+[source,asm]
+----
+.else
+  ; No plaintext yet
+  OCall pTLSCtx::TLS_Context.GetState
+
+  .if eax == TLS_STATE_SHUTDOWN
+    ; ... bestehendes Shutdown-Handling ...
+
+  .elseif eax == TLS_STATE_HANDSHAKE
+    ; --- Renegotiation: Sofort ProcessHandshakeData aufrufen ---
+    ; Die Renegotiation-Daten liegen bereits im Reassembly-Buffer
+    ; (von Decrypt via SECBUFFER_EXTRA dorthin verschoben)
+    mov xbx, pTLSCtx
+    mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
+    .if eax != 0
+      OCall pTLSCtx::TLS_Context.ProcessHandshakeData, \
+            [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
+            [xbx].$Obj(TLS_Context).dReassemblyUsed, xsi
+    .endif
+  .endif
+.endif
+----
+
+=== Was ProcessHandshakeData tut
+
+Bei Renegotiation verhält sich `ProcessHandshakeData` normal:
+
+* *Client-Seite*: Empfängt HelloRequest → antwortet mit ClientHello → normaler Handshake
+* *Server-Seite*: Empfängt neuen ClientHello → AcceptSecurityContext → normaler Handshake
+* `SEC_I_CONTINUE_NEEDED` → QueueSend(Token), warte auf nächste Daten
+* `SEC_E_OK` → Renegotiation abgeschlossen, State → TLS_STATE_DATA
+* `OnHandshakeComplete` wird erneut aufgerufen (signalisiert neuen Session-State)
+
+=== Credential-Handle: Bleibt derselbe
+
+Bei Renegotiation wird der bestehende Credential-Handle wiederverwendet.
+`InitCredentials` wird NICHT erneut aufgerufen. Die bestehende Security-Context
+wird via ISC/ASC fortgeführt (phContext = bestehender Context).
+
+Das funktioniert bereits korrekt: `ProcessHandshakeData` prüft `bContextValid`:
+
+* `bContextValid == TRUE` → Continuation-Aufruf (phContext = &hSecurityContext)
+* Das ist der Renegotiation-Fall
+
+ACHTUNG: Bei *Server-seitigem* SNI haben wir `InitCredentials` in den "bCredentialValid ==
+FALSE"-Pfad verschoben. Bei Renegotiation ist `bCredentialValid` bereits TRUE → der
+SNI-Extraction-Block wird übersprungen → korrekt (kein neues Credential nötig).
+
+== Zusätzliche Überlegungen
+
+=== Sicherheit: Renegotiation-Angriffe
+
+TLS Renegotiation hatte historisch Sicherheitsprobleme (CVE-2009-3555).
+RFC 5746 (Renegotiation Indication Extension) behebt dies. SChannel unterstützt
+RFC 5746 automatisch — keine zusätzliche Konfiguration nötig.
+
+Optional könnte man Renegotiation komplett ablehnen:
+
+[source,asm]
+----
+; Bei SEC_I_RENEGOTIATE: Verbindung trennen statt Handshake
+.if eax == TLS_STATE_HANDSHAKE
+  ; Renegotiation ablehnen (optional, für sicherheitskritische Server)
+  OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_RENEGOTIATION_REJECTED
+  OCall xsi::NetComConnection.Disconnect, SD_BOTH
+.endif
+----
+
+Dies wäre als *konfigurierbare Option* in `TLS_Connection_Config` denkbar:
+
+[source,asm]
+----
+DefineVariable  bAllowRenegotiation,  DWORD,    TRUE    ; Default: erlaubt
+----
+
+=== OnHandshakeComplete: Erneut aufrufen?
+
+Bei erfolgreicher Renegotiation wird der Handshake neu abgeschlossen. Soll
+`OnHandshakeComplete` erneut aufgerufen werden?
+
+* *Pro*: Protocol erfährt vom neuen Session-State (neuer Cipher, neues Cert)
+* *Contra*: Protocol könnte verwirrt sein (doppelter OnHandshakeComplete)
+
+Empfehlung: Ja, erneut aufrufen. Das Protocol kann anhand des bestehenden
+Connection-Status erkennen dass es sich um eine Renegotiation handelt
+(z.B. `pData` ist schon gesetzt, Connection ist bereits in Betrieb).
+
+== Zusammenfassung der Änderungen
+
+[cols="1,3"]
+|===
+| Datei | Änderung
+
+| `NetComConnection.inc` (OnReceivedTLS)
+| Im "No plaintext"-Branch `TLS_STATE_HANDSHAKE` erkennen und sofort
+  `ProcessHandshakeData` aufrufen (mit Daten aus dem Reassembly-Buffer).
+
+| (Optional) `TLS_Connection_Config.inc`
+| Neues Feld `bAllowRenegotiation` (TRUE/FALSE)
+
+| (Optional) `TLS_Context.inc`
+| Neue Error-Konstante `TLS_RENEGOTIATION_REJECTED`
+|===
+
+== Aufwand
+
+Geschätzt: Gering. Die Hauptänderung ist ein `.elseif eax == TLS_STATE_HANDSHAKE`-Branch
+im "No plaintext"-Handler von `OnReceivedTLS`. `ProcessHandshakeData` und
+`Decrypt` handhaben den Rest bereits korrekt.
+
+== Priorität
+
+Niedrig. TLS 1.3 hat keine Renegotiation. In der Praxis wird Renegotiation
+hauptsächlich für nachträgliche Client-Cert-Anforderungen verwendet (Webserver
+die erst nach URL-Routing entscheiden ob ein Cert nötig ist). Für die meisten
+ObjAsm-Anwendungen ist das nicht relevant.
+
+== Implementiert und getestet
+
+Die Renegotiation-Implementierung ist *abgeschlossen* und funktioniert (Status siehe oben).
+
+=== Testanleitung
+
+[source,cmd]
+----
+openssl s_server -cert server.crt -key server.key -port 25774 -tls1_2 -legacy_renegotiation
+----
+
+Im openssl-Terminal nach dem Handshake:
+
+* `r` (lowercase) — Renegotiation *ohne* Client-Cert → funktioniert
+* `R` (uppercase) — Renegotiation *mit* Client-Cert-Anforderung → erfordert
+  einen konfigurierten `TLS_ClientCertProvider`, sonst `TLS_STATE_ERROR`
