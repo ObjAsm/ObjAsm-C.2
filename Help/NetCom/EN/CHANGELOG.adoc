@@ -138,6 +138,18 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   context goes to `TLS_STATE_ERROR` and the connection is aborted (`QueueDestroy` +
   `Close, TRUE`; with an encryption error `OnError` with `TLS_ENCRYPT_ERROR` first); `QueueSend`
   counts only the plaintext of completely queued records. `TLS_SChannelContext.inc` C.2.13 (O40).
+* 32-bit DEBUG builds of NetCom applications did not assemble: the debug macros
+  `DbgOutSockMessage`, `DbgOutComAddrIPV4`, `DbgNetComAddrIPV4` and `DbgConnection` (used by
+  `DbgSockError`, `DbgOnSockError` and `DbgCheckSockReturn`) used 64-bit registers. They are
+  bitness neutral now; the WSA error message no longer shows a stray "t" after the error code
+  ("10054t"), and `DbgConnection` shows the values now (its format specifiers did not use the
+  trigger character of `WriteF`). `NetCom.inc` C.1.4 (O47).
+* In 32-bit builds the local and remote address of connections accepted by a server
+  (`NetComConnection.LocalAddr`, `RemoteAddr`) were wrong: `OnAccepted` copied them directly
+  from the `AcceptEx` buffer. Its layout is not documented; 32-bit processes on 64-bit Windows
+  get `TRANSPORT_ADDRESS` structures there instead of `sockaddr`. `OnAccepted` reads the
+  addresses with `GetAcceptExSockaddrs` now. `NetComConnection.inc` C.1.10, `NetCom.inc` C.1.4
+  (prototype) (O51).
 
 === Removed
 

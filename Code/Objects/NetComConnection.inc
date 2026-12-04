@@ -1,9 +1,13 @@
 ; ==================================================================================================
 ; Title:      NetComConnection.inc
 ; Author:     G. Friedrich
-; Version:    C.1.9
+; Version:    C.1.10
 ; Purpose:    ObjAsm support of NetComConnection objects.
-; Notes:      Version C.1.9, December 2026
+; Notes:      Version C.1.10, December 2026
+;               - OnAccepted reads the endpoint addresses with GetAcceptExSockaddrs. The layout of
+;                 the AcceptEx buffer is not documented: 32-bit processes get TRANSPORT_ADDRESS
+;                 structures there, so LocalAddr and RemoteAddr were wrong in 32-bit builds.
+;             Version C.1.9, December 2026
 ;               - The TLS record handling moved into the TLS context: QueueSend and
 ;                 FlushPendingTLS call TLS_Context.SendData (QueueSendTLS removed), OnReceived
 ;                 calls TLS_Context.ProcessReceived (OnReceivedTLS removed). NetCom no longer
@@ -623,6 +627,8 @@ MethodEnd
 ; Return:     Nothing.
 
 Method NetComConnection.OnAccepted, uses xbx xdi xsi, pIOJob:PIOJOB
+  local pLocalSockAddr:POINTER, dLocalSockAddrLen:DWORD
+  local pRemoteSockAddr:POINTER, dRemoteSockAddrLen:DWORD
 ;  local dRcvLstElpsdTimeSize:DWORD
 
   SetObject xsi
@@ -648,12 +654,31 @@ Method NetComConnection.OnAccepted, uses xbx xdi xsi, pIOJob:PIOJOB
 ;                       addr [xsi].dRcvLstElpsdTime, addr dRcvLstElpsdTimeSize
 ;    DbgCheckSockReturn "NetComConnection.OnAccepted - ERROR on OnReceived getsockopt SO_CONNECT_TIME",, addr [xsi].wName
 
-    ; Get the address of the local endpoint
-    invoke MemClone, addr [xsi].LocalAddr, addr [xbx].IOJOB.DataBuffer.ACCEPT_DATA.LocalAddr, sizeof NETCOMADDR
+    ; Get the addresses of both endpoints. The layout of the AcceptEx buffer is not documented
+    ; (32-bit processes get TRANSPORT_ADDRESS structures), GetAcceptExSockaddrs parses it. The
+    ; arguments must match the AcceptEx call in QueueAccept.
+    mov pLocalSockAddr, NULL
+    mov pRemoteSockAddr, NULL
+    invoke GetAcceptExSockaddrs, [xbx].IOJOB.WSABuf.buf, 0, \
+                                 sizeof ACCEPT_DATA.LocalAddr, sizeof ACCEPT_DATA.RemoteAddr, \
+                                 addr pLocalSockAddr, addr dLocalSockAddrLen, \
+                                 addr pRemoteSockAddr, addr dRemoteSockAddrLen
+    invoke MemZero, addr [xsi].LocalAddr, sizeof NETCOMADDR
+    .if pLocalSockAddr != NULL
+      .if dLocalSockAddrLen > sizeof NETCOMADDR
+        mov dLocalSockAddrLen, sizeof NETCOMADDR
+      .endif
+      invoke MemClone, addr [xsi].LocalAddr, pLocalSockAddr, dLocalSockAddrLen
+    .endif
 ;    DbgNetComAddrIPV4 [xsi].LocalAddr, "NetComConnection.OnAccepted - LocalAddr", addr [xsi].wName
 
-    ; Get the address of the remote endpoint
-    invoke MemClone, addr [xsi].RemoteAddr, addr [xbx].IOJOB.DataBuffer.ACCEPT_DATA.RemoteAddr, sizeof NETCOMADDR
+    invoke MemZero, addr [xsi].RemoteAddr, sizeof NETCOMADDR
+    .if pRemoteSockAddr != NULL
+      .if dRemoteSockAddrLen > sizeof NETCOMADDR
+        mov dRemoteSockAddrLen, sizeof NETCOMADDR
+      .endif
+      invoke MemClone, addr [xsi].RemoteAddr, pRemoteSockAddr, dRemoteSockAddrLen
+    .endif
 ;    DbgNetComAddrIPV4 [xsi].RemoteAddr, "NetComConnection.OnAccepted - RemoteAddr", addr [xsi].wName
 
     ; Notify the NetComConnection's Protocol handler

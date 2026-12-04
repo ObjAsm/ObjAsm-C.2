@@ -141,6 +141,18 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   und die Verbindung wird abgebrochen (`QueueDestroy` + `Close, TRUE`; bei einem
   Verschlüsselungsfehler vorher `OnError` mit `TLS_ENCRYPT_ERROR`); `QueueSend` zählt nur den
   Klartext vollständig eingereihter Records. `TLS_SChannelContext.inc` C.2.13 (O40).
+* 32-Bit-DEBUG-Builds von NetCom-Anwendungen ließen sich nicht assemblieren: Die Debug-Makros
+  `DbgOutSockMessage`, `DbgOutComAddrIPV4`, `DbgNetComAddrIPV4` und `DbgConnection` (genutzt von
+  `DbgSockError`, `DbgOnSockError` und `DbgCheckSockReturn`) verwendeten 64-Bit-Register. Sie sind
+  jetzt bitbreitenneutral; die WSA-Fehlermeldung zeigt kein überzähliges „t“ hinter dem
+  Fehlercode mehr („10054t“), und `DbgConnection` zeigt jetzt die Werte an (die Formatangaben
+  verwendeten nicht das Triggerzeichen von `WriteF`). `NetCom.inc` C.1.4 (O47).
+* In 32-Bit-Builds waren lokale und entfernte Adresse von Verbindungen, die ein Server annimmt
+  (`NetComConnection.LocalAddr`, `RemoteAddr`), falsch: `OnAccepted` kopierte sie direkt aus
+  dem Puffer von `AcceptEx`. Dessen Aufbau ist nicht dokumentiert; 32-Bit-Prozesse unter
+  64-Bit-Windows erhalten dort `TRANSPORT_ADDRESS`-Strukturen statt `sockaddr`. `OnAccepted`
+  liest die Adressen jetzt mit `GetAcceptExSockaddrs`. `NetComConnection.inc` C.1.10,
+  `NetCom.inc` C.1.4 (Prototyp) (O51).
 
 === Entfernt
 

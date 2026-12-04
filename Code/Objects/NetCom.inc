@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      NetCom.inc
 ; Author:     G. Friedrich
-; Version:    C.1.3
+; Version:    C.1.4
 ; Purpose:    ObjAsm object cluster. Support of NetCom objects.
 ; Links:      - http://www.codeproject.com/KB/IP/jbsocketserver3.aspx
 ;             - http://msdn.microsoft.com/en-us/library/ms741394(VS.85).aspx
@@ -39,6 +39,14 @@
 ;
 ;             ServiceNames: look at %WINDIR%\system32\drivers\etc\services
 ;
+;             Version C.1.4, December 2026
+;               - Debug macros DbgOutSockMessage, DbgOutComAddrIPV4, DbgNetComAddrIPV4 and
+;                 DbgConnection are bitness neutral (buffer in xdi/xsi instead of r14/r15); 32-bit
+;                 DEBUG builds assemble again. DbgOutSockMessage: stray "t" after the error code
+;                 removed, the message is limited to the rest of the buffer. DbgConnection: the
+;                 WriteFA format specifiers used byte 9Dh instead of the trigger character A6h
+;                 (no values were shown).
+;               - GetAcceptExSockaddrs prototype (NetComConnection.OnAccepted).
 ;             Version C.1.3, December 2026
 ;               - NetComConnection: the TLS record handling is done by the TLS context
 ;                 (TLS_Context.SendData / ProcessReceived); QueueSendTLS and OnReceivedTLS
@@ -322,6 +330,7 @@ NCE_APPLY_DISCONNECT          equ   2
 NCE_APPLY_MAX_PASSES          equ   100     ; Passes (10 ms apart) while connections are busy
 
 AcceptEx proto WIN_STD_CALL_CONV :SOCKET,:SOCKET,:PVOID,:DWORD,:DWORD,:DWORD,:LPDWORD,:LPOVERLAPPED
+GetAcceptExSockaddrs proto WIN_STD_CALL_CONV :PVOID,:DWORD,:DWORD,:DWORD,:POINTER,:POINTER,:POINTER,:POINTER
 TYPE_CONNECTEX typedef proto :HANDLE, :POINTER, :DWORD, :POINTER, :DWORD, :POINTER, :LPOVERLAPPED
 PTYP_CONNECTEX typedef ptr TYPE_CONNECTEX
 
@@ -712,17 +721,22 @@ DbgOutSockMessage macro WarningText:req, Error, InfoText
   $$Buffersize = 1024
   sub xsp, $$Buffersize                               ;; Reserve a buffer on the stack.
   if TARGET_BITNESS eq 32
-    mov edi, esp                                      ;; Get a pointer to the buffer
+    $$BufferOffset = 0
   else
-    lea r14, [rsp + 28h]                              ;; Get a POINTER to the output buffer
+    $$BufferOffset = 28h                              ;; Homing area + 5th argument of DbgOutTextA
   endif
-  invoke wsprintfA, r14, $OfsCStrA(CRLF, "WSA error code: %lit - "), Error
-  mov ecx, ebx                                        ;; Store error code in ecx
-  lea rbx, [r14 + rax]                                ;; rbx -> Append position
-  invoke NetErr2StrA, ecx, rbx, $$Buffersize - 28h    ;; Get the error message
-  mov CHRA ptr [rbx + xax - 2*sizeof(CHRA)], 0        ;; Remove last CHRLF
-  invoke DbgOutTextA, r14, DbgColorWarning, DbgColorBackground, DBG_EFFECT_NORMAL, ??DbgDstWnd
-  add xsp, 1024                                       ;; Retrieve the string space
+  lea xdi, [xsp + $$BufferOffset]                     ;; Get a POINTER to the output buffer
+  invoke wsprintfA, xdi, $OfsCStrA(CRLF, "WSA error code: %li - "), Error
+  mov ecx, eax                                        ;; Characters written (zero extended)
+  lea xsi, [xdi + xcx]                                ;; xsi -> Append position
+  mov eax, $$Buffersize - $$BufferOffset
+  sub eax, ecx                                        ;; Remaining buffer size in characters
+  invoke NetErr2StrA, Error, xsi, eax                 ;; Get the error message
+  .if eax >= 2
+    mov CHRA ptr [xsi + xax - 2*sizeof(CHRA)], 0      ;; Remove last CRLF
+  .endif
+  invoke DbgOutTextA, xdi, DbgColorWarning, DbgColorBackground, DBG_EFFECT_NORMAL, ??DbgDstWnd
+  add xsp, $$Buffersize                               ;; Retrieve the string space
   DbgShowTxtInfo InfoText, ??DbgDstWnd
   DbgShowSrcInfo ??DbgDstWnd
   invoke DbgOutCmd, DBG_CMD_SINGLE_LINE, DbgColorWarning, DbgColorBackground, ??DbgDstWnd
@@ -765,48 +779,55 @@ DbgCheckSockReturn macro QuotedWarningText:req, InfoText, Dest
 endm
 
 
+; --------------------------------------------------------------------------------------------------
+; Macro:      DbgOutComAddrIPV4
+; Purpose:    Outputs an IPv4 NETCOMADDR (family, port and address).
+; Arguments:  Arg1: NETCOMADDR (memory operand, not based on xsi).
+; Note:       Used inside a DbgSaveContext / DbgLoadContext block. xsi must point to a buffer of
+;             at least 12 BYTEs; eax, ecx, edx and the volatile registers are changed.
+
 DbgOutComAddrIPV4 macro NetComAddr:req
   invoke DbgOutTextA, $OfsCStrA("Family = "), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   movsx edx, SWORD ptr NetComAddr.NETCOMADDR.wFamily
-  invoke sdword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke sdword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 
   invoke DbgOutTextA, $OfsCStrA(", Port = "), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   movzx edx, BYTE ptr NetComAddr.NETCOMADDR.wPort[1]
   mov dh, BYTE ptr NetComAddr.NETCOMADDR.wPort[0]
-  invoke udword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke udword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 
   invoke DbgOutTextA, $OfsCStrA(", IP = "), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   movzx edx, BYTE ptr NetComAddr.NETCOMADDR.Address[0]
-  invoke udword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke udword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   invoke DbgOutTextA, $OfsCStrA("."), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 
   movzx edx, BYTE ptr NetComAddr.NETCOMADDR.Address[1]
-  invoke udword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke udword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   invoke DbgOutTextA, $OfsCStrA("."), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 
   movzx edx, BYTE ptr NetComAddr.NETCOMADDR.Address[2]
-  invoke udword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke udword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
   invoke DbgOutTextA, $OfsCStrA("."), DbgColorDefaultPre, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 
   movzx edx, BYTE ptr NetComAddr.NETCOMADDR.Address[3]
-  invoke udword2decA, r14, edx
-  invoke DbgOutTextA, r14, DbgColorDefaultVar, DbgColorBackground, \
+  invoke udword2decA, xsi, edx
+  invoke DbgOutTextA, xsi, DbgColorDefaultVar, DbgColorBackground, \
                       DBG_EFFECT_NORMAL, ??DbgDstWnd
 endm
 
@@ -817,9 +838,9 @@ DbgNetComAddrIPV4 macro NetComAddr:req, InfoText, Dest
     $$Buffersize = 1024
     sub xsp, $$Buffersize                               ;; Reserve a buffer on the stack.
     if TARGET_BITNESS eq 32
-      mov edi, esp                                      ;; Get a pointer to the buffer
+      mov esi, esp                                      ;; Get a POINTER to the output buffer
     else
-      lea r14, [rsp + 28h]                              ;; Get a POINTER to the output buffer
+      lea rsi, [rsp + 28h]                              ;; Get a POINTER to the output buffer
     endif
     DbgOutComAddrIPV4 [xbx]
 
@@ -874,18 +895,18 @@ DbgConnection macro pConnection:req, InfoText, Dest
     $$Buffersize = 1024
     sub xsp, $$Buffersize                               ;; Reserve a buffer on the stack.
     if TARGET_BITNESS eq 32
-      mov esi, esp                                      ;; Get a pointer to the buffer
+      mov esi, esp                                      ;; Get a POINTER to the output buffer
     else
-      lea r15, [rsp + 28h]                              ;; Get a POINTER to the output buffer
+      lea rsi, [rsp + 28h]                              ;; Get a POINTER to the output buffer
     endif
 
-    mov xdi, r15
-    WriteFA xdi, "Connection = ùHXh", xbx
-    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+    mov xdi, xsi
+    WriteFA xdi, "Connection = ¶HXh", xbx
+    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    FillStringA [r15], <Connection flags = >
-    lea xdi, [r15 + ??StrLen]
+    FillStringA [xsi], <Connection flags = >
+    lea xdi, [xsi + ??StrLen]
     xor eax, eax
     mov edx, [xbx].$Obj(NetComConnection).dFlags
     mov xcx, 32                                         ;; Bits
@@ -896,42 +917,40 @@ DbgConnection macro pConnection:req, InfoText, Dest
     stosb
     loop @B
     mov DCHRA ptr [xdi], "y"                            ;; Set "y" specifier and ZTC
-    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, DBG_EFFECT_NEWLINE, ??DbgDstWnd
+    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    mov xdi, r15
-    WriteFA xdi, "Pending IO-Jobs = ùUD", [xbx].$Obj(NetComConnection).dPendingIOJobs
-    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+    mov xdi, xsi
+    WriteFA xdi, "Pending IO-Jobs = ¶UD", [xbx].$Obj(NetComConnection).dPendingIOJobs
+    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    mov xdi, r15
-    WriteFA xdi, "Completed IO-Jobs = ùUD", [xbx].$Obj(NetComConnection).dCompletedIOJobs
-    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+    mov xdi, xsi
+    WriteFA xdi, "Completed IO-Jobs = ¶UD", [xbx].$Obj(NetComConnection).dCompletedIOJobs
+    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
-;    mov xdi, r15
-;    WriteFA xdi, "Receive last time = ùUD seconds", [xbx].$Obj(NetComConnection).dRcvLstElpsdTime
-;    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+;    mov xdi, xsi
+;    WriteFA xdi, "Receive last time = ¶UD seconds", [xbx].$Obj(NetComConnection).dRcvLstElpsdTime
+;    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
 ;                        DBG_EFFECT_NEWLINE, ??DbgDstWnd
 ;
-;    mov xdi, r15
-;    WriteFA xdi, "Protocol = ùHXh", [xbx].$Obj(NetComConnection).pProtocol
-;    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+;    mov xdi, xsi
+;    WriteFA xdi, "Protocol = ¶HXh", [xbx].$Obj(NetComConnection).pProtocol
+;    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
 ;                        DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    mov xdi, r15
-    WriteFA xdi, "Socket Handle = ùHX ", [xbx].$Obj(NetComConnection).hSocket
-    invoke DbgOutTextA, r15, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
+    mov xdi, xsi
+    WriteFA xdi, "Socket Handle = ¶HX ", [xbx].$Obj(NetComConnection).hSocket
+    invoke DbgOutTextA, xsi, DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    mov r14, r15
     DbgOutComAddrIPV4 [xbx].$Obj(NetComConnection).LocalAddr
     invoke DbgOutTextA, $OfsCStrA(", Local address"), DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
-    mov r14, r15
     DbgOutComAddrIPV4 [xbx].$Obj(NetComConnection).RemoteAddr
     invoke DbgOutTextA, $OfsCStrA(", Remote address"), DBG_COLOR_FORE_CONNECTION, DBG_COLOR_BACK_CONNECTION, \
                         DBG_EFFECT_NEWLINE, ??DbgDstWnd
 
-    add xsp, 1024                                       ;; Retrieve the string space
+    add xsp, $$Buffersize                               ;; Retrieve the string space
 
     DbgLoadContext
   endif
