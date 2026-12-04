@@ -161,6 +161,9 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   Puffer für den Hostnamen war ANSI), dadurch scheiterte die Prüfung des Servernamens
   (`CERT_E_CN_NO_MATCH`). Die TLS-Testprogramme und der Core Test Server lassen sich wieder als
   32 Bit bauen (Fehler A2166) (O48, O49, O50).
+* Testprogramme: Core Test und Stress Test Server setzen den Inaktivitäts-Timeout ihres
+  Supervisors auf 60 s (den Wert des Core Test Clients). Seit O12 prüft der Supervisor auch
+  Serververbindungen, daher wurden sie nach dem Standardwert von 10 s ohne Verkehr geschlossen.
 
 === Entfernt
 

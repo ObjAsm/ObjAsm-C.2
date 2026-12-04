@@ -157,6 +157,9 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   method. The TLS Test client sent the SNI "l" instead of the host name in WIDE builds (the host
   name buffer was ANSI), so the server name check failed (`CERT_E_CN_NO_MATCH`). The TLS Test
   programs and the Core Test server can be built as 32 bit again (error A2166) (O48, O49, O50).
+* Test programs: the Core Test and Stress Test servers set the inactivity timeout of their
+  supervisor to 60 s (the value of the Core Test client). Since O12 the supervisor checks server
+  connections too, so they were closed after the default of 10 s without traffic.
 
 === Removed
 
