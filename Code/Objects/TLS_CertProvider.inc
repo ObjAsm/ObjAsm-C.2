@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_CertProvider.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.0
+; Version:    C.2.1
 ; Purpose:    ObjAsm abstract base class shared by TLS_ClientCertProvider and
 ;             TLS_ServerCertProvider. Holds the common certificate search state
 ;             (search type, search value, store name) and the shared Windows certificate
@@ -13,6 +13,14 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptacquirecertificateprivatekey
 ; Notes:      Requires TLS_Context.inc (for TLS_SEARCH_BY_xxx constants).
 ;             Requires wincrypt.inc (for CERT_FIND_xxx, CERT_STORE_PROV_SYSTEM, etc.).
+;             Version C.2.1
+;               - FindCert checks every match instead of returning the first one. It accepts
+;                 only certificates that are valid now, have the required enhanced key usage
+;                 (pRequiredUsage, set by the default providers) and a private key. Of these, the
+;                 one with the latest NotAfter wins (a renewed certificate next to the old one).
+;               - FindCert returns NULL if no search value is set (before, a serial search
+;                 dereferenced the NULL pointer).
+;               - New: IsCertUsable, HasPrivateKey (taken from FindCert).
 ;             Version C.2.0
 ;               - Initial release. Extracted shared state and lookup from
 ;                 TLS_DefaultServerCertProvider / TLS_DefaultClientCertProvider and the
@@ -53,6 +61,9 @@ endif
 ifndef CERT_STORE_READONLY_FLAG
   CERT_STORE_READONLY_FLAG          equ 00008000h
 endif
+ifndef CRYPT_E_NOT_FOUND
+  CRYPT_E_NOT_FOUND                 equ 80092004h
+endif
 
 
 ; --------------------------------------------------------------------------------------------------
@@ -63,9 +74,18 @@ endif
 ;             instantiated directly; use a concrete derived provider instead.
 ; Notes:      - Init sets the default store name "MY".
 ;             - SetSearchCriteria / SetStoreName configure the lookup before GetXxxCert.
-;             - FindCert opens the store, searches, verifies private key, and closes the
-;               store. The caller frees the returned CERT_CONTEXT via
+;               The setters are not synchronized: configure the provider before it is used by
+;               connections (GetXxxCert runs in worker threads and only reads the settings).
+;             - FindCert opens the store, searches, selects the best usable certificate and
+;               closes the store. The caller frees the returned CERT_CONTEXT via
 ;               CertFreeCertificateContext.
+;             - Search types: the thumbprint (SHA-1 hash) selects exactly one certificate and is
+;               the recommended choice. The subject search is a case-insensitive substring match
+;               on the subject name (e.g. "example.com" also finds "www.example.com"). The serial
+;               number is unique only per issuer.
+;             - pRequiredUsage: ANSI OID of the required enhanced key usage (EKU), NULL = no
+;               EKU filter. The default providers set serverAuth resp. clientAuth; a certificate
+;               without an EKU extension is valid for all uses.
 
 Object TLS_CertProvider, TLS_CertProviderID, Primer
   RedefineMethod    Init,               POINTER         ; -> Owner
@@ -75,11 +95,14 @@ Object TLS_CertProvider, TLS_CertProviderID, Primer
   VirtualMethod     SetStoreName,       POINTER         ; pStoreName (String)
   VirtualMethod     SetStoreScope,      DWORD           ; dStoreScope (CERT_SYSTEM_STORE_xxx)
   StaticMethod      FindCert                            ; -> xax: CERT_CONTEXT or NULL
+  VirtualMethod     IsCertUsable,       POINTER         ; pCertContext -> eax: TRUE / FALSE
+  StaticMethod      HasPrivateKey,      POINTER         ; pCertContext -> eax: TRUE / FALSE
 
   DefineVariable    dSearchType,        DWORD,          0
   DefineVariable    pSearchValue,       POINTER,        NULL
   DefineVariable    pStoreName,         POINTER,        NULL    ; Default set in Init to "MY"
   DefineVariable    dStoreScope,        DWORD,          0       ; Default set in Init (CurrentUser)
+  DefineVariable    pRequiredUsage,     POINTER,        NULL    ; -> ANSI EKU OID, NULL = any
 ObjectEnd
 
 
@@ -162,24 +185,43 @@ MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_CertProvider.FindCert
-; Purpose:    Search the configured Windows certificate store for a certificate matching the
-;             instance search criteria (dSearchType / pSearchValue / pStoreName / dStoreScope).
-;             Verifies that the found certificate has an associated private key via
-;             CryptAcquireCertificatePrivateKey.
+; Purpose:    Search the configured Windows certificate store for the certificates matching the
+;             instance search criteria (dSearchType / pSearchValue / pStoreName / dStoreScope)
+;             and select the best usable one: IsCertUsable (validity period, EKU) and
+;             HasPrivateKey must pass; of these, the certificate with the latest NotAfter wins.
 ; Arguments:  None. The store location is taken from the dStoreScope instance variable
 ;             (configure via SetStoreScope; default set in Init).
-; Return:     xax = -> CERT_CONTEXT if found and has private key, NULL otherwise.
+; Return:     xax = -> CERT_CONTEXT of the selected certificate, NULL if none is usable.
 ; Note:       The caller is responsible for calling CertFreeCertificateContext on the returned
 ;             CERT_CONTEXT when it is no longer needed. The store is opened and closed here.
 
 Method TLS_CertProvider.FindCert, uses xbx xdi xsi
-  local hStore:HANDLE, dFindType:DWORD, hKey:XWORD, dKeySpec:DWORD, bCallerFree:DWORD
-  local dOpenFlags:DWORD
+  local hStore:HANDLE, dFindType:DWORD, pFindPara:POINTER, dOpenFlags:DWORD
   local pCertSerial:POINTER, pSearchSerial:POINTER, dSerialSize:DWORD
+  local pCandidateTime:POINTER
 
   SetObject xsi
-  xor eax, eax
-  mov xbx, xax                                       ;xbx = NULL (default return value)
+  xor ebx, ebx                                        ;xbx = selected cert (NULL = none)
+
+  ; Map TLS_SEARCH_BY_xxx to CERT_FIND_xxx
+  .if [xsi].pSearchValue == NULL
+    DbgWarning "TLS_CertProvider.FindCert - No search value"
+    jmp @@Exit
+  .endif
+  mov eax, [xsi].dSearchType
+  .if eax == TLS_SEARCH_BY_SUBJECT
+    mov dFindType, CERT_FIND_SUBJECT_STR
+    m2m pFindPara, [xsi].pSearchValue, xax
+  .elseif eax == TLS_SEARCH_BY_THUMBPRINT
+    mov dFindType, CERT_FIND_HASH
+    m2m pFindPara, [xsi].pSearchValue, xax
+  .elseif eax == TLS_SEARCH_BY_SERIAL
+    mov dFindType, CERT_FIND_ANY                      ;Serial numbers are compared below
+    mov pFindPara, NULL
+  .else
+    DbgWarning "TLS_CertProvider.FindCert - Unknown search type"
+    jmp @@Exit
+  .endif
 
   ; Open the system certificate store read-only. Without CERT_STORE_READONLY_FLAG the store is
   ; opened for writing, which fails with ACCESS_DENIED for non-admin accounts (e.g. a service
@@ -190,100 +232,169 @@ Method TLS_CertProvider.FindCert, uses xbx xdi xsi
   invoke CertOpenStore, CERT_STORE_PROV_SYSTEM, 0, 0, dOpenFlags, [xsi].pStoreName
   .if xax == NULL
     DbgWarning "TLS_CertProvider.FindCert - Cannot open store"
-    xor eax, eax
-    ExitMethod
+    jmp @@Exit
   .endif
   mov hStore, xax
 
-  ; Map TLS_SEARCH_BY_xxx to CERT_FIND_xxx flags
-  mov eax, [xsi].dSearchType
-  .if eax == TLS_SEARCH_BY_SUBJECT
-    mov dFindType, CERT_FIND_SUBJECT_STR
-  .elseif eax == TLS_SEARCH_BY_THUMBPRINT
-    mov dFindType, CERT_FIND_HASH
-  .elseif eax == TLS_SEARCH_BY_SERIAL
-    mov dFindType, CERT_FIND_ANY
-  .else
-    ; Unknown search type - close store and return NULL
-    invoke CertCloseStore, hStore, 0
-    xor eax, eax
-    ExitMethod
-  .endif
+  ; Check every match. CertFindCertificateInStore frees the context passed as pPrevCertContext,
+  ; also when it returns NULL at the end => only the selected certificate is duplicated.
+  xor edi, edi                                        ;xdi = current match (iteration context)
+  .while TRUE
+    invoke CertFindCertificateInStore, hStore, X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, \
+                                       0, dFindType, pFindPara, xdi
+    .break .if xax == NULL
+    mov xdi, xax
 
-  ; Search for the certificate
-  mov xdi, NULL                                       ;xdi = pPrevCertContext (for iteration)
-
-  .if [xsi].dSearchType == TLS_SEARCH_BY_SERIAL
-    ; Serial number search: iterate through all certificates and compare serial numbers.
-    ; pSearchValue points to a CRYPT_INTEGER_BLOB with the target serial number.
-    .while TRUE
-      invoke CertFindCertificateInStore, hStore, \
-             X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, \
-             0, CERT_FIND_ANY, NULL, xdi
-      .break .if xax == NULL
-      mov xdi, xax                                   ;xdi = current cert context
-
-      ; Get the certificate's serial number blob
+    .if [xsi].dSearchType == TLS_SEARCH_BY_SERIAL
+      ; pSearchValue -> CRYPT_INTEGER_BLOB with the serial number (little endian, as in CERT_INFO)
       mov xax, [xdi].CERT_CONTEXT.pCertInfo
       mov ecx, [xax].CERT_INFO.SerialNumber.cbData
       mov dSerialSize, ecx
       mov xax, [xax].CERT_INFO.SerialNumber.pbData
       mov pCertSerial, xax
-
-      ; Get the search criteria serial number blob
       mov xdx, [xsi].pSearchValue
-      mov eax, [xdx].CRYPT_INTEGER_BLOB.cbData
-      .if eax == dSerialSize                         ;same size?
-        mov xdx, [xsi].pSearchValue
-        mov xdx, [xdx].CRYPT_INTEGER_BLOB.pbData
-        mov pSearchSerial, xdx
-        invoke MemComp, pCertSerial, pSearchSerial, dSerialSize
-        .if eax == 0
-          mov xbx, xdi                               ;xbx = found cert
-          .break
-        .endif
-      .endif
-    .endw
-  .else
-    ; Subject or Thumbprint search: direct CertFindCertificateInStore call
-    invoke CertFindCertificateInStore, hStore, \
-           X509_ASN_ENCODING or PKCS_7_ASN_ENCODING, \
-           0, dFindType, [xsi].pSearchValue, NULL
-    mov xbx, xax                                     ;xbx = found cert (or NULL)
-  .endif
-
-  ; If certificate found, verify private key association
-  .if xbx != NULL
-    m2z hKey
-    m2z dKeySpec
-    m2z bCallerFree
-    invoke CryptAcquireCertificatePrivateKey, xbx, \
-           CRYPT_ACQUIRE_COMPARE_KEY_FLAG or CRYPT_ACQUIRE_SILENT_FLAG or CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, \
-           NULL, addr hKey, addr dKeySpec, addr bCallerFree
-    .if eax == FALSE
-      ; No private key associated - free the cert and return NULL
-      DbgWarning "TLS_CertProvider.FindCert - No private key"
-      invoke CertFreeCertificateContext, xbx
-      mov xbx, NULL
-    .else
-      ; Private key verified. If caller must free the key handle, do so.
-      .if bCallerFree != FALSE
-        .if dKeySpec == CERT_NCRYPT_KEY_SPEC
-          invoke NCryptFreeObject, hKey
-        .else
-          invoke CryptReleaseContext, hKey, 0
-        .endif
-      .endif
+      .continue .if ecx != [xdx].CRYPT_INTEGER_BLOB.cbData
+      m2m pSearchSerial, [xdx].CRYPT_INTEGER_BLOB.pbData, xax
+      invoke MemComp, pCertSerial, pSearchSerial, dSerialSize
+      .continue .if eax != 0
     .endif
-  .else
-    DbgWarning "TLS_CertProvider.FindCert - Certificate not found"
+
+    ; Only a later NotAfter replaces the current selection
+    .if xbx != NULL
+      mov xax, [xdi].CERT_CONTEXT.pCertInfo
+      lea xax, [xax].CERT_INFO.NotAfter
+      mov pCandidateTime, xax
+      mov xdx, [xbx].CERT_CONTEXT.pCertInfo
+      lea xdx, [xdx].CERT_INFO.NotAfter
+      invoke CompareFileTime, pCandidateTime, xdx
+      .continue .if SDWORD ptr eax <= 0
+    .endif
+
+    OCall xsi.IsCertUsable, xdi
+    .continue .if eax == FALSE
+    OCall xsi.HasPrivateKey, xdi                     ;Last check: opens the key
+    .continue .if eax == FALSE
+
+    ; New selection
+    .if xbx != NULL
+      invoke CertFreeCertificateContext, xbx
+    .endif
+    invoke CertDuplicateCertificateContext, xdi
+    mov xbx, xax
+  .endw
+
+  .if xbx == NULL
+    DbgWarning "TLS_CertProvider.FindCert - No usable certificate found"
   .endif
 
-  ; Close the certificate store
+  ; The selected context keeps its own reference to the store
   invoke CertCloseStore, hStore, 0
 
-  ; Return the certificate context (or NULL)
+@@Exit:
   mov xax, xbx
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_CertProvider.IsCertUsable
+; Purpose:    Check whether a certificate can be used for TLS: it must be valid now (NotBefore <=
+;             now <= NotAfter) and, if pRequiredUsage is set, allow this enhanced key usage.
+;             A certificate without EKU (extension and property) is valid for all uses.
+;             Derived providers can redefine this method to add own criteria.
+; Arguments:  Arg1: -> CERT_CONTEXT.
+; Return:     eax = TRUE if usable, FALSE otherwise.
+
+Method TLS_CertProvider.IsCertUsable, uses xbx xdi xsi, pCertContext:POINTER
+  local dUsageSize:DWORD, dCount:DWORD, dResult:DWORD
+
+  SetObject xsi
+  mov dResult, FALSE
+
+  ; Validity period: 0 = valid now, -1 = not yet valid, 1 = expired
+  mov xax, pCertContext
+  invoke CertVerifyTimeValidity, NULL, [xax].CERT_CONTEXT.pCertInfo
+  .if eax != 0
+    DbgWarning "TLS_CertProvider.IsCertUsable - Outside the validity period"
+    jmp @@Exit
+  .endif
+
+  .if [xsi].pRequiredUsage == NULL
+    mov dResult, TRUE
+    jmp @@Exit
+  .endif
+
+  ; Enhanced key usage from the extension and the property (dwFlags = 0)
+  mov dUsageSize, 0
+  invoke CertGetEnhancedKeyUsage, pCertContext, 0, NULL, addr dUsageSize
+  .if eax == FALSE || dUsageSize == 0
+    jmp @@Exit
+  .endif
+  MemAlloc dUsageSize
+  .if xax == NULL
+    jmp @@Exit
+  .endif
+  mov xbx, xax                                        ;xbx -> CTL_USAGE (CERT_ENHKEY_USAGE)
+  invoke SetLastError, 0
+  invoke CertGetEnhancedKeyUsage, pCertContext, 0, xbx, addr dUsageSize
+  .if eax != FALSE
+    .if [xbx].CTL_USAGE.cUsageIdentifier == 0
+      ; No identifiers: CRYPT_E_NOT_FOUND = valid for all uses, otherwise for none
+      invoke GetLastError
+      .if eax == CRYPT_E_NOT_FOUND
+        mov dResult, TRUE
+      .endif
+    .else
+      m2m dCount, [xbx].CTL_USAGE.cUsageIdentifier, eax
+      mov xdi, [xbx].CTL_USAGE.rgpszUsageIdentifier
+      .repeat
+        invoke StrCompA, POINTER ptr [xdi], [xsi].pRequiredUsage
+        .if eax == 0
+          mov dResult, TRUE
+          .break
+        .endif
+        add xdi, sizeof POINTER
+        dec dCount
+      .until ZERO?
+    .endif
+  .endif
+  MemFree xbx
+  .if dResult == FALSE
+    DbgWarning "TLS_CertProvider.IsCertUsable - Required key usage missing"
+  .endif
+
+@@Exit:
+  mov eax, dResult
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_CertProvider.HasPrivateKey
+; Purpose:    Check that the private key of a certificate is available
+;             (CryptAcquireCertificatePrivateKey, silent, compares the public key). The key
+;             handle is released again.
+; Arguments:  Arg1: -> CERT_CONTEXT.
+; Return:     eax = TRUE if the private key is available, FALSE otherwise.
+
+Method TLS_CertProvider.HasPrivateKey,, pCertContext:POINTER
+  local hKey:XWORD, dKeySpec:DWORD, bCallerFree:DWORD
+
+  m2z hKey
+  m2z dKeySpec
+  m2z bCallerFree
+  invoke CryptAcquireCertificatePrivateKey, pCertContext, \
+         CRYPT_ACQUIRE_COMPARE_KEY_FLAG or CRYPT_ACQUIRE_SILENT_FLAG or CRYPT_ACQUIRE_ALLOW_NCRYPT_KEY_FLAG, \
+         NULL, addr hKey, addr dKeySpec, addr bCallerFree
+  .if eax == FALSE
+    DbgWarning "TLS_CertProvider.HasPrivateKey - No private key"
+  .else
+    ; If the caller must free the key handle, do so
+    .if bCallerFree != FALSE
+      .if dKeySpec == CERT_NCRYPT_KEY_SPEC
+        invoke NCryptFreeObject, hKey
+      .else
+        invoke CryptReleaseContext, hKey, 0
+      .endif
+    .endif
+    mov eax, TRUE
+  .endif
 MethodEnd
 
 endif

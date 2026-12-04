@@ -17,6 +17,10 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 * `TLS_Connection_Config.LockRead` / `UnlockRead`: geteilter Lesezugriff auf die Config, während
   andere Threads ihre Setter aufrufen dürfen (siehe Behoben, O18). Der Lock ist nicht rekursiv.
   `TLS_Connection_Config.inc` C.2.3.
+* `TLS_CertProvider.IsCertUsable` (virtuell: Gültigkeitszeitraum und erforderliche EKU, für eigene
+  Kriterien redefinierbar), `TLS_CertProvider.HasPrivateKey` und das Feld `pRequiredUsage`
+  (ANSI-OID, NULL = kein EKU-Filter); die Konstante `TLS_MAX_SNI_LENGTH` (253).
+  `TLS_CertProvider.inc` C.2.1, `TLS_ServerCertProvider.inc` C.2.1 (O20).
 
 === Geändert
 
@@ -47,6 +51,22 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   kam nur `OnError`. `NetComConnection.inc` C.1.8 (O46).
 * `TLS_SChannelContext.TranslateError` liefert die Fehlertexte im Zeichentyp des Builds (ANSI oder
   WIDE); bisher auch in WIDE-Builds ANSI-Strings. `TLS_SChannelContext.inc` C.2.11 (O10).
+* `TLS_CertProvider.FindCert` prüft alle Treffer, statt den ersten zu nehmen. Es nimmt nur
+  Zertifikate, die jetzt gültig sind, die erforderliche EKU haben und deren privater Schlüssel
+  zugänglich ist; von diesen gewinnt das mit dem spätesten `NotAfter`, z.B. das erneuerte neben
+  dem alten. `TLS_DefaultServerCertProvider` verlangt serverAuth, `TLS_DefaultClientCertProvider`
+  clientAuth; ein Zertifikat ohne EKU gilt für alle Zwecke. Ein abgelaufenes Server-Zertifikat,
+  auch per Thumbprint gewählt, lässt den Handshake jetzt schon beim Server mit
+  `TLS_SERVER_CERT_NOT_PROVIDED` scheitern statt erst beim Client an der Zertifikatsprüfung. Der
+  Thumbprint ist die empfohlene Suche, die Subject-Suche bleibt ein Teilstring-Treffer.
+  `TLS_CertProvider.inc` C.2.1, `TLS_DefaultServerCertProvider.inc` C.2.1,
+  `TLS_DefaultClientCertProvider.inc` C.2.1 (O20).
+* `TLS_ServerCertProvider.GetServerCert` bekommt den SNI-Namen als geprüfte Kopie in
+  Kleinbuchstaben mit abschließender Null. Ungültige Namen (andere Zeichen als Buchstaben,
+  Ziffern, `-`, `_` und `.`, leere Labels oder Labels über 63 Zeichen, mehr als 253 Zeichen, Punkt
+  am Ende) kommen als NULL an, wie ein fehlendes SNI. Bisher zeigte der Zeiger ungeprüft und ohne
+  Null in den Reassembly-Buffer. Eigene Provider vergleichen mit klein geschriebenen Namen.
+  `TLS_ServerCertProvider.inc` C.2.1, `TLS_SChannelContext.inc` C.2.12 (O20).
 
 === Behoben
 
@@ -82,6 +102,9 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   Ein Lasttest mit mehreren Setter- und Leser-Threads fand vorher fehlende und falsche Werte sowie
   Abstürze (Heap-Corruption, Access Violation), danach keine Fehler. `TLS_Connection_Config.inc`
   C.2.3, `TLS_SChannelContext.inc` C.2.11 (O18).
+* `TLS_CertProvider.FindCert` griff bei der Suche nach Seriennummer ohne Suchwert
+  (`SetSearchCriteria, TLS_SEARCH_BY_SERIAL, NULL`) auf Adresse 0 zu. Ohne Suchwert liefert es
+  jetzt NULL. `TLS_CertProvider.inc` C.2.1 (O20).
 
 * Nutzdaten, die die Gegenstelle während einer TLS-1.2-Renegotiation sendet, gingen ohne Meldung
   verloren: SChannel verwirft sie in ISC/ASC und kann sie auch mit `DecryptMessage` nicht

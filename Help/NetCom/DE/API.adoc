@@ -537,9 +537,10 @@ ObjectEnd
 Method MyServerCertProv.GetServerCert, uses xbx xsi, pSNIHostname:POINTER, dSNILen:DWORD
   local hStore:HANDLE
   SetObject xsi
-  ; pSNIHostname: ANSI, NICHT null-terminiert, Länge = dSNILen
-  ; dSNILen == 0: Kein SNI (Client verwendete IP-Adresse) → Default-Cert nehmen
-  ; dSNILen > 0: Zertifikat basierend auf Hostnamen auswählen
+  ; pSNIHostname == NULL: kein SNI (Client verwendete IP-Adresse) oder ungültiger Name
+  ;   → Default-Cert nehmen
+  ; sonst: geprüfte Kopie in Kleinbuchstaben, null-terminiert, Länge = dSNILen (ohne Null),
+  ;   nur während des Aufrufs gültig → Zertifikat basierend auf Hostnamen auswählen
 
   ; Nur lesend öffnen: ohne CERT_STORE_READONLY_FLAG scheitert das Öffnen für Konten ohne
   ; Schreibrecht (z.B. ein Dienst, der LocalMachine\MY liest)
@@ -563,9 +564,17 @@ MethodEnd
 NOTE: IP-Adressen erzeugen kein SNI (RFC 6066). Nur DNS-Hostnamen lösen die
 SNI-Extension im ClientHello aus.
 
+NOTE: Der SNI-Name kommt vom Client und ist nicht vertrauenswürdig. Die TLS-Schicht prüft ihn
+vor dem Aufruf: 1 bis `TLS_MAX_SNI_LENGTH` (253) Zeichen, Labels mit 1 bis 63 Zeichen aus
+Buchstaben, Ziffern, `-` und `_`, getrennt durch einzelne Punkte, kein Punkt am Ende. Ein
+ungültiger Name kommt als NULL an, wie ein fehlendes SNI. `GetServerCert` läuft in einem
+Worker-Thread, einmal pro Server-Verbindung; ein Provider bedient alle Verbindungen einer Config
+und muss deshalb thread-sicher sein.
+
 NOTE: Das zurückgegebene Zertifikat braucht einen zugänglichen privaten Schlüssel (dieses
-Beispiel prüft das nicht; `FindCert` der eingebauten Provider schon). Der Aufrufer gibt den
-Context mit `CertFreeCertificateContext` frei; SChannel hält eine eigene Referenz.
+Beispiel prüft das nicht und nimmt den ersten Treffer; `FindCert` der eingebauten Provider
+wählt aus, siehe unten). Der Aufrufer gibt den Context mit `CertFreeCertificateContext` frei;
+SChannel hält eine eigene Referenz.
 
 TIP: Statt eines eigenen Providers können die eingebauten `TLS_DefaultServerCertProvider`
 (LocalMachine-Store) bzw. `TLS_DefaultClientCertProvider` (CurrentUser-Store) verwendet werden.
@@ -575,6 +584,19 @@ setzt ihn auf LocalMachine) und den Store-Lookup (`FindCert`) bereitstellt. Eige
 `TLS_ServerCertProvider` / `TLS_ClientCertProvider` ableiten, erben dieselben Helfer und können
 `ACall xsi.FindCert` aufrufen statt den Store manuell zu öffnen. Ladereihenfolge:
 `MakeObjects TLS_CertProvider` muss vor den konkreten Providern stehen.
+
+`FindCert` prüft alle Treffer und nimmt nur Zertifikate, die jetzt gültig sind, die passende
+erweiterte Schlüsselverwendung haben (Server: serverAuth, Client: clientAuth; ein Zertifikat ohne
+EKU gilt für alle Zwecke) und deren privater Schlüssel zugänglich ist. Von diesen gewinnt das
+Zertifikat mit dem spätesten Ablaufdatum (`NotAfter`), z.B. das erneuerte neben dem alten. Findet
+`FindCert` keines, scheitert der Handshake (Server: `TLS_SERVER_CERT_NOT_PROVIDED`).
+
+* Der Thumbprint (`TLS_SEARCH_BY_THUMBPRINT`) bestimmt genau ein Zertifikat und ist die
+  empfohlene Suche.
+* Die Suche nach dem Subject ist ein Teilstring-Treffer ohne Beachtung der Groß- und
+  Kleinschreibung: `example.com` findet auch `www.example.com`.
+* Die Seriennummer ist nur pro Aussteller eindeutig.
+* Die Setter sind nicht synchronisiert: den Provider vor der ersten Verbindung konfigurieren.
 
 == Verbindungsabbau
 

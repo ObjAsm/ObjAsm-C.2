@@ -17,6 +17,10 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 * `TLS_Connection_Config.LockRead` / `UnlockRead`: shared read access to the config while other
   threads may call its setters (see Fixed, O18). The lock is not recursive.
   `TLS_Connection_Config.inc` C.2.3.
+* `TLS_CertProvider.IsCertUsable` (virtual: validity period and required EKU, can be redefined for
+  own criteria), `TLS_CertProvider.HasPrivateKey` and the field `pRequiredUsage` (ANSI OID, NULL =
+  no EKU filter); the constant `TLS_MAX_SNI_LENGTH` (253). `TLS_CertProvider.inc` C.2.1,
+  `TLS_ServerCertProvider.inc` C.2.1 (O20).
 
 === Changed
 
@@ -47,6 +51,22 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   called. `NetComConnection.inc` C.1.8 (O46).
 * `TLS_SChannelContext.TranslateError` returns the error texts in the character type of the build
   (ANSI or WIDE); before, ANSI strings also in WIDE builds. `TLS_SChannelContext.inc` C.2.11 (O10).
+* `TLS_CertProvider.FindCert` checks every match instead of taking the first one. It accepts only
+  certificates that are valid now, have the required EKU and an accessible private key; of these,
+  the one with the latest `NotAfter` wins, e.g. the renewed one next to the old one.
+  `TLS_DefaultServerCertProvider` requires serverAuth, `TLS_DefaultClientCertProvider` clientAuth;
+  a certificate without EKU is valid for all uses. An expired server certificate, also when
+  selected by thumbprint, now makes the handshake fail on the server with
+  `TLS_SERVER_CERT_NOT_PROVIDED` instead of later in the certificate check of the client. The
+  thumbprint is the recommended search, the subject search remains a substring match.
+  `TLS_CertProvider.inc` C.2.1, `TLS_DefaultServerCertProvider.inc` C.2.1,
+  `TLS_DefaultClientCertProvider.inc` C.2.1 (O20).
+* `TLS_ServerCertProvider.GetServerCert` receives the SNI name as a checked lowercase copy with a
+  terminating zero. Invalid names (characters other than letters, digits, `-`, `_` and `.`, empty
+  labels or labels over 63 characters, more than 253 characters, a trailing dot) arrive as NULL,
+  like a missing SNI. Before, the pointer pointed unchecked and without a zero into the reassembly
+  buffer. Own providers compare with lowercase names. `TLS_ServerCertProvider.inc` C.2.1,
+  `TLS_SChannelContext.inc` C.2.12 (O20).
 
 === Fixed
 
@@ -81,6 +101,9 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   connections set up afterwards. A load test with several setter and reader threads found missing
   and wrong values and crashes (heap corruption, access violation) before, no errors after.
   `TLS_Connection_Config.inc` C.2.3, `TLS_SChannelContext.inc` C.2.11 (O18).
+* `TLS_CertProvider.FindCert` accessed address 0 in a serial number search without a search value
+  (`SetSearchCriteria, TLS_SEARCH_BY_SERIAL, NULL`). Without a search value it now returns NULL.
+  `TLS_CertProvider.inc` C.2.1 (O20).
 
 * Application data that the peer sends during a TLS 1.2 renegotiation was lost without notice:
   SChannel discards it in ISC/ASC and cannot deliver it with `DecryptMessage` either. Such records

@@ -486,8 +486,9 @@ als `pszTargetName` übergeben und bewirkt:
   an die Connection übergeben. Wird in beiden ISC-Aufrufen (first call + continuation) übergeben.
 
 | Server
-| SNI wird aus dem ClientHello extrahiert via `SslGetServerIdentity` und an
-  `GetServerCert(pSNI, dSNILen)` übergeben. Der Provider wählt das Zertifikat.
+| SNI wird aus dem ClientHello extrahiert via `SslGetServerIdentity`, geprüft und als Kopie in
+  Kleinbuchstaben an `GetServerCert(pSNI, dSNILen)` übergeben (`CopySNIHostname`). Der Provider
+  wählt das Zertifikat.
   Siehe Abschnitt "Server-seitiges SNI".
 |===
 
@@ -836,6 +837,10 @@ ProcessHandshakeData (Server, erster Aufruf)
   │     ├── SslGetServerIdentity(pData, dDataSize, &pSNI, &dSNILen, 0)
   │     │   (extrahiert SNI aus ClientHello-Rohdaten im Reassembly-Buffer)
   │     │
+  │     ├── CopySNIHostname(pSNI, dSNILen, cSNIHostname)
+  │     │   (prüft den Namen, kopiert ihn in Kleinbuchstaben mit Null auf den Stack;
+  │     │    ungültig → pSNI = NULL, dSNILen = 0)
+  │     │
   │     ├── InitCredentials(SECPKG_CRED_INBOUND, pSNI, dSNILen)
   │     │   (ruft GetServerCert mit SNI-Info auf → Zertifikat auswählen)
   │     │
@@ -854,6 +859,8 @@ ProcessHandshakeData (Server, erster Aufruf)
 * Der String ist *NICHT null-terminiert* (Länge in dSNILen)
 * SEC_E_OK + dSNILen > 0 = SNI gefunden
 * SEC_E_OK + dSNILen == 0 = kein SNI im ClientHello (Client verwendete IP-Adresse)
+* Der Zeiger geht nicht an den Provider: `CopySNIHostname` prüft den Namen und legt eine Kopie an
+  (siehe unten).
 * Minimum: Windows 8 / Server 2012
 
 IMPORTANT: IP-Adressen (127.0.0.1, 192.168.x.x etc.) erzeugen *kein* SNI!
@@ -863,13 +870,20 @@ RFC 6066: "Literal IPv4 and IPv6 addresses are not permitted in HostName."
 
 [source,asm]
 ----
-VirtualAbstract  GetServerCert, POINTER, DWORD  ; pSNIHostname (ANSI, nicht null-terminiert), dSNILen
+VirtualAbstract  GetServerCert, POINTER, DWORD  ; pSNIHostname (geprüfte Kopie oder NULL), dSNILen
 ----
 
-* `pSNIHostname` = ANSI-String, zeigt in den Reassembly-Buffer, NICHT null-terminiert
-* `dSNILen` = Länge in Bytes (0 wenn kein SNI vorhanden)
-* Bei `dSNILen == 0`: Fallback auf Default-Zertifikat (wie bisher)
-* Bei `dSNILen > 0`: Zertifikat basierend auf dem Hostnamen auswählen
+* `pSNIHostname` = NULL, wenn der ClientHello kein SNI enthält oder der Name ungültig ist; sonst
+  eine ANSI-Kopie in Kleinbuchstaben mit abschließender Null, nur während des Aufrufs gültig
+  (lokaler Puffer in `ProcessHandshakeData`)
+* `dSNILen` = Länge ohne die Null (1 bis `TLS_MAX_SNI_LENGTH` = 253; 0 ohne SNI)
+* Gültig sind Labels mit 1 bis 63 Zeichen aus Buchstaben, Ziffern, `-` und `_`, getrennt durch
+  einzelne Punkte, ohne Punkt am Ende (RFC 6066). Leerzeichen, Steuerzeichen, Bytes ab 80h und
+  leere Labels machen den Namen ungültig.
+* Bei `pSNIHostname == NULL`: Fallback auf das Default-Zertifikat
+* Sonst: Zertifikat anhand des Hostnamens auswählen, mit kleingeschriebenen Namen vergleichen
+* Der Name kommt vom Client (nicht vertrauenswürdig): nur zur Auswahl verwenden, nicht als
+  Dateiname oder Formatstring
 
 === Architektur-Entscheidung: InitCredentials verschoben
 
@@ -888,7 +902,7 @@ Client-seitig ist `InitCredentials` unverändert in `StartClientHandshake` (wird
 Method MyMultiVhostProvider.GetServerCert, uses xbx xsi, pSNIHostname:POINTER, dSNILen:DWORD
   SetObject xsi
   ; pSNIHostname vergleichen und passendes Zertifikat laden
-  ; Bei dSNILen == 0: Default-Zertifikat verwenden
+  ; Bei pSNIHostname == NULL: Default-Zertifikat verwenden
   ...
 MethodEnd
 ----
@@ -926,9 +940,23 @@ TLS_CertProvider                     (Suchkriterien + Store-Lookup FindCert)
 
 | `FindCert`
 | Öffnet den Store schreibgeschützt (`CERT_STORE_READONLY_FLAG or CERT_STORE_OPEN_EXISTING_FLAG`,
-  Scope aus `dStoreScope`; so auch ohne Admin-Rechte nutzbar), sucht das Zertifikat, prüft den Private Key
-  und gibt das `CERT_CONTEXT` zurück (oder NULL). Parameterlos — nutzt die Instanzfelder.
+  Scope aus `dStoreScope`; so auch ohne Admin-Rechte nutzbar) und prüft alle Treffer. Von den
+  Zertifikaten, die `IsCertUsable` und `HasPrivateKey` bestehen, gewinnt das mit dem spätesten
+  `NotAfter`; Rückgabe `CERT_CONTEXT` oder NULL. Parameterlos — nutzt die Instanzfelder.
+
+| `IsCertUsable, pCertContext`
+| Virtuell: jetzt gültig (`CertVerifyTimeValidity`) und, wenn `pRequiredUsage` gesetzt ist, diese
+  EKU (Erweiterung und Property; ohne EKU gilt ein Zertifikat für alle Zwecke). Abgeleitete
+  Provider können eigene Kriterien ergänzen.
+
+| `HasPrivateKey, pCertContext`
+| Privater Schlüssel zugänglich (`CryptAcquireCertificatePrivateKey`, still)?
 |===
+
+`pRequiredUsage` (ANSI-OID, NULL = kein EKU-Filter) setzt `TLS_DefaultServerCertProvider.Init`
+auf serverAuth und `TLS_DefaultClientCertProvider.Init` auf clientAuth. Der Thumbprint bestimmt
+genau ein Zertifikat und ist die empfohlene Suche; die Subject-Suche ist ein Teilstring-Treffer
+(`example.com` findet auch `www.example.com`), die Seriennummer ist nur pro Aussteller eindeutig.
 
 === Empfohlener Ableitungspunkt für eigene Store-basierte Provider
 

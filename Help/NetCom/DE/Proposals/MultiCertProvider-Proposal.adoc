@@ -1,13 +1,15 @@
 = TLS_MultiCertProvider — Designvorschlag
 :author: ObjAsm
-:revdate: 2026-11-30
+:revdate: 2026-12-04
 :toc:
 
 == Status
 
 Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
 Die SNI-Infrastruktur (SslGetServerIdentity + GetServerCert mit pSNI/dSNILen) ist bereits
-implementiert und getestet.
+implementiert und getestet. Seit O20 (Teil 1) bekommt `GetServerCert` eine geprüfte, klein
+geschriebene Kopie des SNI-Namens mit abschließender Null (oder NULL), und `FindCert` wählt unter
+allen Treffern aus (Gültigkeit, EKU, privater Schlüssel, spätestes `NotAfter`).
 
 NOTE: Seit dem CertProvider-Refactoring erbt `TLS_ServerCertProvider` von der gemeinsamen
 Basisklasse `TLS_CertProvider`. Ein `TLS_MultiCertProvider` bekommt daher `SetSearchCriteria`,
@@ -67,14 +69,15 @@ CERT_MAP_ENTRY ends
 
 ----
 GetServerCert(pSNI, dSNILen):
-  if dSNILen == 0:
+  if pSNI == NULL (kein oder ungültiges SNI):
     → Default-Cert verwenden (pDefaultSearchValue)
   else:
-    → CertMap iterieren, Hostname vergleichen (case-insensitive, dSNILen Bytes)
+    → CertMap iterieren, Hostname vergleichen (pSNI ist klein geschrieben und null-terminiert)
     → Match gefunden → Cert aus Store laden mit diesem SearchValue
     → Kein Match → Default-Cert verwenden
 
-  → SetSearchCriteria(SearchValue) + FindCert (geerbt: Store-Lookup und Private-Key-Prüfung)
+  → SetSearchCriteria(SearchValue) + FindCert (geerbt: Store-Lookup und Auswahl nach
+    Gültigkeit, EKU, privatem Schlüssel und spätestem NotAfter)
   → Return CERT_CONTEXT oder NULL
 ----
 
@@ -125,10 +128,10 @@ Empfehlung: Kein Cache für die erste Version. Optimierung bei Bedarf.
 == Abhängigkeiten
 
 * Benötigt: `SortedDataCollection` (bereits vorhanden)
-* Benötigt: `StrCompIA` oder ähnliche case-insensitive Vergleichsfunktion
+* Vergleich: `StrCompA` genügt, wenn die Hostnamen der CertMap klein geschrieben gespeichert
+  werden (die SNI-Kopie ist klein geschrieben)
 * SNI-Infrastruktur: Bereits implementiert (GetServerCert bekommt pSNI/dSNILen)
-* Der SNI-Name kommt vom Client (nicht vertrauenswürdig), ist nicht NUL-terminiert und zeigt in
-  den Reassembly-Buffer: nur mit `dSNILen` vergleichen, nicht speichern.
-* Die Zertifikatsauswahl von `FindCert` (Teilstring-Treffer beim Subject, erster Treffer gewinnt,
-  kein Filter nach Gültigkeit oder EKU) gilt dann für jeden Eintrag; siehe Roadmap (O20).
-  Thumbprints als Suchwert sind eindeutig und daher vorzuziehen.
+* Der SNI-Name kommt vom Client (nicht vertrauenswürdig). Die TLS-Schicht prüft ihn und übergibt
+  eine Kopie, die nur während des Aufrufs gültig ist: nicht speichern, nur vergleichen.
+* `FindCert` wählt für jeden Eintrag unter allen Treffern aus. Die Subject-Suche bleibt ein
+  Teilstring-Treffer: Thumbprints als Suchwert sind eindeutig und daher vorzuziehen.

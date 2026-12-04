@@ -168,9 +168,12 @@ Notes:
   bytes). A paused connection has no inactivity timeout, the pause timeout applies instead.
 - **Receive limit**: maximum of received bytes the protocol has not consumed yet. Exceeding it
   aborts the connection with `NCCN_RCV_LIMIT_EXCEEDED`. Set it to at least the largest message.
-- **Certificate value**: subject search is a substring match (first hit wins). Serial number
-  and thumbprint are hex bytes; blanks, `:` and `-` are ignored. The serial number is entered as
-  displayed by Windows (big-endian). The certificate must have a private key.
+- **Certificate value**: subject search is a substring match; the thumbprint selects exactly one
+  certificate. Serial number and thumbprint are hex bytes; blanks, `:` and `-` are ignored. The
+  serial number is entered as displayed by Windows (big-endian). Of all matches, the provider uses
+  only certificates that are valid now, have the required enhanced key usage (server:
+  serverAuth, client: clientAuth, or no EKU) and a private key; the one with the latest expiry
+  date wins.
 - **Store**: the combo box lists the system stores of the selected scope; a custom name can be
   typed in.
 - **Algorithms**: the list shows the ALG_IDs SChannel offers on this host

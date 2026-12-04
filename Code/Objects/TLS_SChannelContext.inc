@@ -1,13 +1,17 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.11
+; Version:    C.2.12
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Version C.2.12
+;               - The server certificate provider receives a checked, lowercase, zero-terminated
+;                 copy of the SNI host name (new CopySNIHostname) or NULL if it is invalid; before,
+;                 it got a pointer into the reassembly buffer without a terminating zero.
 ;             Version C.2.11
 ;               - ApplyConfig reads the config under its shared lock (TLS_Connection_Config
 ;                 C.2.3, LockRead/UnlockRead) and accesses the fields directly; the getters for
@@ -487,6 +491,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    GenerateControlToken, POINTER, DWORD, POINTER ; pToken, dTokenSize, -> SecBuffer
   StaticMethod    SendValidationAlert                 ; Fatal alert after ValidatePeer failed
   StaticMethod    SendRejectAlert,    POINTER, DWORD  ; pClientHello, dDataSize (alert in clear)
+  StaticMethod    CopySNIHostname,    POINTER, DWORD, POINTER ; pSource, dLength, pDest -> eax = length
 
   ; SSPI-Handles
   DefineVariable  hCredential,        CredHandle,     {}
@@ -1331,6 +1336,7 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   local bClientCertTried:DWORD
   local ConnInfo:SecPkgContext_ConnectionInfo
   local dFailCode:DWORD
+  local cSNIHostname[TLS_MAX_SNI_LENGTH + 1]:BYTE
 
   SetObject xsi
 
@@ -1550,6 +1556,24 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     invoke SslGetServerIdentity, pData, dDataSize, addr pSNIHostname, addr dSNILen, 0
     ; SEC_E_OK = SNI found, pSNIHostname points INTO pData buffer (no alloc needed)
     ; Any other status = no SNI, pSNIHostname stays NULL
+    .if eax != 0
+      mov pSNIHostname, NULL
+    .endif
+    ; The provider gets a checked lowercase copy with a terminating zero, or NULL if the name is
+    ; invalid (contract of TLS_ServerCertProvider.GetServerCert)
+    .if pSNIHostname != NULL
+      OCall xsi.CopySNIHostname, pSNIHostname, dSNILen, addr cSNIHostname
+      mov dSNILen, eax
+      .if eax == 0
+        DbgWarning "TLS: Invalid SNI host name ignored"
+        mov pSNIHostname, NULL
+      .else
+        lea xax, cSNIHostname
+        mov pSNIHostname, xax
+      .endif
+    .else
+      mov dSNILen, 0
+    .endif
 
     ; Initialize server credentials with SNI info for certificate selection
     OCall xsi.InitCredentials, SECPKG_CRED_INBOUND, pSNIHostname, dSNILen
@@ -2125,12 +2149,71 @@ Method TLS_SChannelContext.GetNegotiatedProtocol, uses xsi
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.CopySNIHostname
+; Purpose:    Check the SNI host name of a ClientHello and copy it in lowercase with a terminating
+;             zero (contract of TLS_ServerCertProvider.GetServerCert). Valid: 1..TLS_MAX_SNI_LENGTH
+;             characters, labels of 1..63 characters from letters, digits, '-' and '_', separated
+;             by single dots, no trailing dot (RFC 6066).
+; Arguments:  Arg1: -> Host name from SslGetServerIdentity (not zero-terminated).
+;             Arg2: Length in bytes.
+;             Arg3: -> Destination buffer of at least TLS_MAX_SNI_LENGTH + 1 bytes.
+; Return:     eax = Length of the copy without the zero, 0 if the name is invalid (the destination
+;             then holds an empty string).
+
+Method TLS_SChannelContext.CopySNIHostname, uses xbx xdi xsi, pSource:POINTER, dLength:DWORD, pDest:POINTER
+  mov xsi, pSource
+  mov xdi, pDest
+  mov ecx, dLength
+  .if ecx == 0 || ecx > TLS_MAX_SNI_LENGTH
+    jmp @@Invalid
+  .endif
+  xor ebx, ebx                                        ;ebx = index
+  xor edx, edx                                        ;edx = length of the current label
+  .repeat
+    mov al, [xsi + xbx]
+    .if al == '.'
+      .if edx == 0
+        jmp @@Invalid                                 ;Leading dot or empty label
+      .endif
+      xor edx, edx
+    .else
+      .if al >= 'A' && al <= 'Z'
+        or al, 20h                                    ;Lowercase
+      .elseif al >= 'a' && al <= 'z'
+      .elseif al >= '0' && al <= '9'
+      .elseif al == '-' || al == '_'
+      .else
+        jmp @@Invalid
+      .endif
+      inc edx
+      .if edx > 63
+        jmp @@Invalid
+      .endif
+    .endif
+    mov [xdi + xbx], al
+    inc ebx
+  .until ebx == ecx
+  .if edx == 0
+    jmp @@Invalid                                     ;Trailing dot
+  .endif
+  mov BYTE ptr [xdi + xbx], 0
+  mov eax, ebx
+  ExitMethod
+
+@@Invalid:
+  mov BYTE ptr [xdi], 0
+  xor eax, eax
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_SChannelContext.InitCredentials
 ; Purpose:    Initializes SSPI credentials via AcquireCredentialsHandle.
 ;             In client mode (SECPKG_CRED_OUTBOUND): Creates anonymous credentials without a
 ;             certificate. In server mode (SECPKG_CRED_INBOUND): Obtains the server certificate
 ;             from the configured TLS_ServerCertProvider and uses it for credential creation.
 ; Arguments:  Arg1: dUsage - SECPKG_CRED_OUTBOUND (client) or SECPKG_CRED_INBOUND (server).
+;             Arg2: -> SNI host name for GetServerCert (checked copy, see CopySNIHostname) or NULL.
+;             Arg3: SNI host name length without the terminating zero.
 ; Return:     eax = OBJ_OK on success, TLS_SERVER_CERT_REQUIRED / TLS_SERVER_CERT_NOT_PROVIDED /
 ;             TLS_CREDENTIAL_ERROR / TLS_BUFFER_ALLOC_FAILED on failure.
 

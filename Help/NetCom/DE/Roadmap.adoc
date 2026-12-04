@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-12-03
+:revdate: 2026-12-04
 
 == Zweck
 
@@ -34,7 +34,7 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
-| O20 | Zertifikatsauswahl im Store, Credentials pro Verbindung | Offen | <<o20>>
+| O20 | Credentials pro Verbindung (Credential-Cache) | Offen | <<o20>>
 | –   | ALPN | Idee | <<features>>
 | –   | Session Resumption / Credential-Cache | Idee | <<features>>
 | –   | Mehrere Server-Zertifikate per SNI | Idee | <<features>>
@@ -138,17 +138,17 @@ Vorgesehen: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` über eine
 (kostet Netzwerkzugriffe beim Handshake).
 
 [[o20]]
-=== O20 – Zertifikatsauswahl im Store, Credentials pro Verbindung (Offen, niedrig)
+=== O20 – Credentials pro Verbindung (Offen, niedrig)
 
-`CERT_FIND_SUBJECT_STR` ist ein Teilstring-Treffer, der erste Treffer gewinnt, ohne Filter nach
-Gültigkeit oder EKU; die Suche nach Seriennummer ignoriert den Aussteller. Der SNI-Name in
-`GetServerCert` kommt vom Client, ist nicht NUL-terminiert und zeigt in den Reassembly-Buffer.
 Jede Verbindung erzeugt eigene Credentials (`AcquireCredentialsHandle`), server-seitig mit
-Store-Lookup bei jedem ClientHello; das kostet CPU bei jedem Handshake (früher Teil von O10).
+Store-Lookup bei jedem ClientHello; das kostet CPU bei jedem Handshake (früher Teil von O10). Die
+Zertifikatsauswahl im Store und der SNI-Vertrag (Teil 1) sind umgesetzt, siehe
+<<done,Bereits umgesetzt>>.
 
-Vorgesehen: Thumbprint bevorzugen, nach `NotAfter` und serverAuth-EKU filtern, den SNI-Vertrag
-dokumentieren, Credentials cachen, server-seitig pro SNI (siehe Proposal Session Resumption,
-Credential-Cache).
+Vorgesehen: Credentials cachen, server-seitig pro SNI (siehe Proposal Session Resumption,
+Credential-Cache). Die Seriennummer ist nur pro Aussteller eindeutig; eine Suche nach Aussteller
+und Seriennummer (`CERT_FIND_SUBJECT_CERT`) wäre möglich, der Thumbprint deckt den Bedarf aber
+schon ab.
 
 [[features]]
 == TLS: neue Funktionen (Proposals)
@@ -169,8 +169,8 @@ Credential-Cache).
 
 | Mehrere Server-Zertifikate per SNI (`TLS_MultiCertProvider`)
 | Idee
-| `Proposals/MultiCertProvider-Proposal.adoc`. SNI-Infrastruktur vorhanden; die
-  Zertifikatsauswahl hängt an O20.
+| `Proposals/MultiCertProvider-Proposal.adoc`. SNI-Infrastruktur, SNI-Vertrag und
+  Zertifikatsauswahl sind vorhanden (O20, Teil 1).
 
 | Client-Zertifikat per Dialog (`TLS_UIClientCertProvider`)
 | Idee
@@ -188,6 +188,7 @@ Credential-Cache).
 | `Proposals/OpenSSLEngine-Proposal.adoc`. Großes Teilprojekt; O40/O41 vorher umsetzen.
 |===
 
+[[done]]
 == Bereits umgesetzt
 
 Zur Einordnung der Proposals:
@@ -214,6 +215,10 @@ Zur Einordnung der Proposals:
   `TLS-Architecture.adoc`, Abschnitt „TLS_Connection_Config“.
 * `TranslateError` im Zeichentyp des Builds, `bValidatorIsSet` entfernt (O10, ohne den Punkt
   „Credentials pro Verbindung“, der jetzt zu O20 gehört): `CHANGELOG.adoc`.
+* Zertifikatsauswahl im Store: `FindCert` nimmt unter allen Treffern das gültige Zertifikat mit
+  passender EKU und privatem Schlüssel mit dem spätesten `NotAfter`; `GetServerCert` bekommt eine
+  geprüfte, klein geschriebene Kopie des SNI-Namens (O20, Teil 1): `API.adoc`, Abschnitt
+  „Server-Zertifikats-Provider“.
 
 == Vorgehen bei Änderungen
 

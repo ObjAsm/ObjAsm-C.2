@@ -540,9 +540,10 @@ ObjectEnd
 Method MyServerCertProv.GetServerCert, uses xbx xsi, pSNIHostname:POINTER, dSNILen:DWORD
   local hStore:HANDLE
   SetObject xsi
-  ; pSNIHostname: ANSI, NOT null-terminated, length = dSNILen
-  ; dSNILen == 0: No SNI (client used IP address) → use default cert
-  ; dSNILen > 0: Select certificate based on hostname
+  ; pSNIHostname == NULL: no SNI (client used IP address) or an invalid name
+  ;   → use default cert
+  ; otherwise: checked lowercase copy, null-terminated, length = dSNILen (without the zero),
+  ;   valid only during the call → select certificate based on hostname
 
   ; Open read-only: without CERT_STORE_READONLY_FLAG the open fails for accounts without
   ; write access (e.g. a service reading LocalMachine\MY)
@@ -566,9 +567,16 @@ MethodEnd
 NOTE: IP addresses do not produce SNI (RFC 6066). Only DNS hostnames trigger
 the SNI extension in the ClientHello.
 
+NOTE: The SNI name comes from the client and is untrusted. The TLS layer checks it before the
+call: 1 to `TLS_MAX_SNI_LENGTH` (253) characters, labels of 1 to 63 characters from letters,
+digits, `-` and `_`, separated by single dots, no trailing dot. An invalid name arrives as NULL,
+like a missing SNI. `GetServerCert` runs in a worker thread, once per server connection; one
+provider serves all connections of a config and must therefore be thread-safe.
+
 NOTE: The returned certificate must have an accessible private key (this sample does not
-check it; `FindCert` of the built-in providers does). The caller releases the context with
-`CertFreeCertificateContext`; SChannel keeps its own reference.
+check it and takes the first match; `FindCert` of the built-in providers selects, see below).
+The caller releases the context with `CertFreeCertificateContext`; SChannel keeps its own
+reference.
 
 TIP: Instead of a custom provider you can use the built-in `TLS_DefaultServerCertProvider`
 (LocalMachine store) or `TLS_DefaultClientCertProvider` (CurrentUser store). Both derive from
@@ -578,6 +586,19 @@ and the store lookup (`FindCert`) plus the store scope (`SetStoreScope`, default
 `TLS_ServerCertProvider` / `TLS_ClientCertProvider` inherit the same helpers and may call
 `ACall xsi.FindCert` instead of opening the store manually. Load order:
 `MakeObjects TLS_CertProvider` must come before the concrete providers.
+
+`FindCert` checks every match and accepts only certificates that are valid now, have the
+matching enhanced key usage (server: serverAuth, client: clientAuth; a certificate without EKU
+is valid for all uses) and an accessible private key. Of these, the certificate with the latest
+expiry date (`NotAfter`) wins, e.g. the renewed one next to the old one. If `FindCert` finds
+none, the handshake fails (server: `TLS_SERVER_CERT_NOT_PROVIDED`).
+
+* The thumbprint (`TLS_SEARCH_BY_THUMBPRINT`) selects exactly one certificate and is the
+  recommended search.
+* The subject search is a case-insensitive substring match: `example.com` also finds
+  `www.example.com`.
+* The serial number is unique only per issuer.
+* The setters are not synchronized: configure the provider before the first connection.
 
 == Connection Teardown
 
