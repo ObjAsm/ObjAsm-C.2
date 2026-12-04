@@ -1,13 +1,15 @@
 = OpenSSL als alternative TLS-Engine — Designvorschlag
 :author: ObjAsm
-:revdate: 2026-11-30
+:revdate: 2026-12-04
 :toc:
 
 == Status
 
 Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
 Großes, eigenständiges Vorhaben auf `TLS_Context`-Ebene. Vor Implementierung sollte dieses
-Dokument zu einer vollständigen Spezifikation ausgebaut werden.
+Dokument zu einer vollständigen Spezifikation ausgebaut werden. Die Vorarbeit in NetCom ist
+erledigt: Die Record-Verarbeitung liegt im TLS-Kontext (O40, O41, siehe den Hinweis in
+„Engine-Abstraktion“).
 
 == Motivation
 
@@ -48,13 +50,18 @@ TLS_Context  (abstrakt: Encrypt/Decrypt/Handshake)
 ----
 
 Eine OpenSSL-Engine müsste die vollständige Handshake-State-Machine, Encrypt/Decrypt und die
-BIO-Anbindung an den bestehenden IOCP-Datenpfad (Reassembly-Buffer, PlaintextChain) abbilden.
+BIO-Anbindung an den bestehenden IOCP-Datenpfad (`ReadReceived`, `DeliverPlaintext`,
+`QueueSendRaw`) abbilden.
 
-NOTE: Stand 2026-11-30: `NetComConnection` greift heute direkt auf die Reassembly-Felder von
-`TLS_Context` zu (`pReassemblyBuffer`, `dReassemblyUsed`, `pDeferredExtra`) und enthält die
-Handshake- und Decrypt-Schleifen sowie die Record-Fragmentierung beim Senden. Eine zweite Engine
-müsste diese Felder genauso bedienen. Die Roadmap-Punkte O40 und O41 verlagern die Sende- und
-Empfangslogik in den TLS-Kontext; sie sind die sinnvolle Vorarbeit für eine OpenSSL-Engine.
+NOTE: Seit 2026-12-04 (`TLS_Context` C.2.8, O40 und O41) liegt die Record-Verarbeitung im
+TLS-Kontext: `NetComConnection` ruft `TLS_Context.SendData` und `TLS_Context.ProcessReceived` auf
+und greift nicht mehr auf die Buffer des Kontexts zu; der Reassembly-Buffer gehört zu
+`TLS_SChannelContext`. Ein `TLS_OpenSSLContext` implementiert diese beiden Methoden mit eigenen
+Buffern (z.B. Memory-BIOs) und nutzt dieselben NetCom-Methoden wie `TLS_SChannelContext`
+(`ReadReceived`, `DeliverPlaintext`, `QueueSendRaw`, `FlushPendingTLS`, `ShutdownSend`; siehe
+`../TLS-Architecture.adoc`, Abschnitt „Schichtgrenze NetCom / TLS-Kontext“). `Encrypt`, `Decrypt`
+und `ProcessHandshakeData` sind in `TLS_Context` weiterhin abstrakt deklariert, obwohl NetCom sie
+nicht aufruft; sie müssten implementiert oder aus der Schnittstelle genommen werden.
 Wie `TLS_SChannelContext` würde ein `TLS_OpenSSLContext` nach `NetCom` geladen; NetCom selbst
 kennt nur `TLS_Context` (Ladereihenfolge siehe `../TLS-Architecture.adoc`).
 
@@ -100,7 +107,8 @@ Provider sollte genau ein Format liefern.
 | Ggf. Rückgabetyp-Abstraktion für Credentials definieren (opakes Handle statt CERT_CONTEXT)
 
 | `TLS_OpenSSLContext.inc/.asm`
-| Neue Engine: SSL_CTX/SSL/BIO, Handshake-State-Machine, Encrypt/Decrypt, IOCP-Anbindung
+| Neue Engine: SSL_CTX/SSL/BIO, Handshake-State-Machine, `SendData` / `ProcessReceived`,
+  IOCP-Anbindung
 
 | CertProvider
 | Neue Ableitungen (`TLS_OpenSSL*CertProvider`) die X509/EVP_PKEY liefern — KEIN Format-Enum

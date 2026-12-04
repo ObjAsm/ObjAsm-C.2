@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Context.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.7
+; Version:    C.2.8
 ; Purpose:    ObjAsm TLS/SSL encryption support for the NetCom framework.
 ;             Defines TLS state constants, search type constants, error codes, and the abstract
 ;             TLS_Context base class used by NetComConnection for polymorphic TLS operations.
@@ -9,6 +9,15 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/secauthn/creating-an-schannel-security-context
 ; Notes:      Applications that use TLS load this object before NetCom (MakeObjects or LoadObjects);
 ;             NetCom itself includes only its definition, so NetCom without TLS links no TLS code.
+;             Version C.2.8
+;               - New abstract methods SendData (fragment, encrypt and send application data) and
+;                 ProcessReceived (TLS record state machine of the receive path). They replace
+;                 NetComConnection.QueueSendTLS and the state machine of
+;                 NetComConnection.OnReceivedTLS; NetCom calls only these two in the data path.
+;               - The reassembly buffer fields (pReassemblyBuffer, dReassemblyCapacity,
+;                 dReassemblyUsed, pDeferredExtra) and dMaxMessageSize moved to
+;                 TLS_SChannelContext: NetCom no longer accesses them, every engine keeps its own
+;                 buffers.
 ;             Version C.2.7
 ;               - SetAllowedCipherSuites copies the array (before: the caller's pointer was kept).
 ;                 If the copy cannot be allocated, it returns TLS_BUFFER_ALLOC_FAILED and keeps
@@ -129,6 +138,10 @@ endif
 ;             TLS operations. Derived classes (e.g. TLS_SChannelContext) implement the
 ;             concrete behavior.
 ; Notes:      Virtual abstract methods must be overridden by derived classes.
+;             NetComConnection uses StartClientHandshake / StartServerHandshake, SendData,
+;             ProcessReceived, Shutdown, GetState and ApplyConfig. Encrypt, Decrypt and
+;             ProcessHandshakeData are the primitives of an engine, called by its own SendData /
+;             ProcessReceived.
 ;             Configuration methods (SetAllowedProtocols, SetAllowedCipherSuites) enforce
 ;             protection: they return an error if called while a handshake is active.
 
@@ -155,6 +168,11 @@ Object TLS_Context, TLS_ContextID, Primer
   VirtualAbstract   GetState              ; Return in eax: TLS_STATE_xxx
   VirtualAbstract   ApplyConfig,          POINTER
                                           ; pTLS_Connection_Config (NULL = keep the settings)
+  VirtualAbstract   SendData,             POINTER, POINTER, DWORD
+                                          ; pConnection, pData, dDataSize
+                                          ; -> eax = plaintext BYTEs queued
+  VirtualAbstract   ProcessReceived,      POINTER
+                                          ; pConnection (connection CritSect held)
 
   ; --- Concrete virtual methods (configuration & query) ---
   VirtualMethod     SetCertValidator,       POINTER       ; pTLS_CertValidator
@@ -178,18 +196,11 @@ Object TLS_Context, TLS_ContextID, Primer
   DefineVariable    pAllowedCipherSuites, POINTER,  NULL  ;Owned copy of the ALG_ID array
   DefineVariable    dCipherSuiteCount,    DWORD,    0     ;!= 0 with pAllowedCipherSuites = NULL:
                                                           ;restriction not available (fail closed)
-  DefineVariable    dMaxMessageSize,      DWORD,    0     ;Max plaintext bytes per TLS record (set after handshake)
   DefineVariable    pTargetName,          POINTER,  NULL  ;Server hostname for SNI (ANSI, owned via StrNewA)
   DefineVariable    bVerifyServerName,    DWORD,    TRUE  ;Validate cert CN/SAN against pTargetName
   DefineVariable    bMutualAuth,          DWORD,    FALSE ;Server: request and require a client certificate
   DefineVariable    bHandshakeDone,       DWORD,    FALSE ;TRUE after the first completed handshake
   DefineVariable    bCloseNotifyReceived, DWORD,    FALSE ;TRUE after the peer's close_notify
-
-  ; Reassembly buffer (managed by derived class, accessed by NetComConnection)
-  DefineVariable    pReassemblyBuffer,    POINTER,  NULL
-  DefineVariable    dReassemblyCapacity,  DWORD,    0
-  DefineVariable    dReassemblyUsed,      DWORD,    0
-  DefineVariable    pDeferredExtra,       POINTER,  NULL  ;Deferred EXTRA shift pointer (set by Decrypt)
 ObjectEnd
 
 

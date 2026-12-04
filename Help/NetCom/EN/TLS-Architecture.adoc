@@ -1,12 +1,14 @@
 = NetCom TLS Architecture – Chain-based Receive
 :author: ObjAsm
-:revdate: 2026-12-03
+:revdate: 2026-12-04
 
 == Overview
 
 The TLS integration in NetCom uses a chain-based receive design that respects the existing
 IOCP architecture and guarantees the correct data order, even when IOCP completions are
-delivered by several worker threads in arbitrary order.
+delivered by several worker threads in arbitrary order. NetCom transports the bytes; the TLS
+context handles the records (reassembly, handshake, encryption and decryption), see
+<<layer-boundary>>.
 
 Only one thread at a time runs through the TLS code per connection: the worker thread enters
 the connection CritSect before every completion, only one WSARecv is outstanding at a time (the
@@ -25,7 +27,7 @@ The `NetComConnection` uses two separate IOJob chains:
 
 | `RcvIOJobChain`
 | Raw ciphertext IOJobs (WSARecv)
-| Drain loop in `OnReceivedTLS`
+| `ReadReceived` (called by `TLS_Context.ProcessReceived`)
 
 | `PlaintextChain`
 | Decrypted plaintext IOJobs
@@ -39,9 +41,10 @@ Non-TLS connections use only `RcvIOJobChain` (unchanged compared to the original
 ----
 WSARecv → IOJob (IOF_JOB_COMPLETED) → RcvIOJobChain
     → QueueReceive (the next WSARecv is posted BEFORE the TLS processing; not critical,
-      because the drain loop only takes completed IOJobs)
-    → (drain loop: chain from the front, completed IOJobs only)
-Reassembly buffer (TLS_Context.pReassemblyBuffer)
+      because ReadReceived only takes completed IOJobs)
+    → OnReceived → TLS_Context.ProcessReceived (connection CritSect held)
+    → (NetComConnection.ReadReceived: chain from the front, completed IOJobs only)
+Reassembly buffer (TLS_SChannelContext.pReassemblyBuffer)
     → (Decrypt: in place, SSPI DecryptMessage)
 pPlaintext (points INTO the reassembly buffer)
     → (DeliverPlaintext: MemClone into fresh IOJobs)
@@ -53,10 +56,10 @@ PlaintextChain → Protocol.IsDataComplete? / ProcessData
 
 ----
 QueueSend (enters the CritSect)
-  ├─ TLS_STATE_DATA:            FlushPendingTLS (older data first), then QueueSendTLS
-  │                               → fragmentation to dMaxMessageSize (cbMaximumMessage)
-  │                               → TLS_Context.Encrypt (header | data | trailer in the
-  │                                 pEncryptBuffer) → IOJobs → WSASend
+  ├─ TLS_STATE_DATA:            FlushPendingTLS (older data first), then TLS_Context.SendData
+  │                               → fragmentation to StreamSizes.cbMaximumMessage
+  │                               → Encrypt (header | data | trailer in the pEncryptBuffer)
+  │                               → QueueSendRaw per record → IOJobs → WSASend
   ├─ TLS_STATE_NONE/HANDSHAKE:  copy into the PendingSendChain (nothing is sent)
   └─ TLS_STATE_SHUTDOWN/ERROR:  send nothing, return 0
 
@@ -68,7 +71,9 @@ SSPI tokens (handshake, alerts, close_notify) → TLS_SChannelContext.SendToken
 ----
 
 Application data is therefore never sent in clear. The `pEncryptBuffer` is reused for every
-`Encrypt`; the output must be copied before the next call.
+`Encrypt`; `SendData` queues each record with `QueueSendRaw` (which copies it into IOJobs)
+before the next `Encrypt`. A record that cannot be encrypted or queued completely aborts the
+connection (see <<layer-boundary>>).
 
 `QueueSendRaw` holds the CritSect across all fragments and sends nothing more after `Close`
 (`NCC_CLOSED`). Only `QueueSend` checks `NCC_SND_PAUSED`, for application data; SSPI tokens
@@ -87,9 +92,9 @@ Application data is therefore never sent in clear. The `pEncryptBuffer` is reuse
 | IOJobPool
 | `dBufferSize` (`NetComEngine.Init`); recommended 16 KB + 1 KB
 
-| Drain → Decrypt
-| TLS_Context.pReassemblyBuffer
-| TLS_Context
+| ReadReceived → Decrypt
+| TLS_SChannelContext.pReassemblyBuffer
+| TLS_SChannelContext
 | 18437 B (`TLS_MAX_RECORD_SIZE`) / possibly larger after StreamSizes
 
 | Plaintext hand-over
@@ -99,7 +104,7 @@ Application data is therefore never sent in clear. The `pEncryptBuffer` is reuse
 |===
 
 With 16 KB + 1 KB (`TT_IOJOB_BUFFER_SIZE` in the TLS Test) a complete TLS record including
-header and trailer fits into one IOJob; `QueueSendTLS` then sends one IOJob per record. In
+header and trailer fits into one IOJob; `SendData` then queues one IOJob per record. In
 measurements the CPU time of the TLS Test Server for the 15 MB echo test dropped from 2.6 s to
 1.8 s.
 
@@ -107,18 +112,20 @@ measurements the CPU time of the TLS Test Server for the 15 MB echo test dropped
 
 === 1. Order Guarantee
 
-The drain loop iterates the `RcvIOJobChain` from the *front* and stops at the first IOJob that
-is not completed. The chain order (append order in `DoRcvIOJob`) corresponds to the TCP byte
-sequence.
+`NetComConnection.ReadReceived` iterates the `RcvIOJobChain` from the *front* and stops at the
+first IOJob that is not completed. The chain order (append order in `DoRcvIOJob`) corresponds
+to the TCP byte sequence. An IOJob that does not fit into the free part of the reassembly
+buffer is consumed partially; the rest stays at the front of the chain for the next call.
 
 === 2. IOF_JOB_COMPLETED
 
 Is set in `NetComEngine` (IOCP worker thread) *before* `OnReceived` is called. Only IOJobs with
-this flag are processed in the drain loop.
+this flag are read by `ReadReceived`.
 
 === 3. Reassembly Buffer
 
-Lives as `DefineVariable` in `TLS_Context` (base class):
+Lives as `DefineVariable` in `TLS_SChannelContext` (in the base class `TLS_Context` up to
+C.2.7, O41); NetCom does not access it:
 
 * `pReassemblyBuffer` → heap-allocated buffer
 * `dReassemblyCapacity` → allocated size
@@ -148,15 +155,15 @@ the handshake or inactivity timeout (O4).
 === 4. Deferred EXTRA Shift
 
 `Decrypt` does *not* shift EXTRA data in the reassembly buffer immediately.
-Instead `pDeferredExtra` is set. The caller (`OnReceivedTLS`) first lets `DeliverPlaintext`
+Instead `pDeferredExtra` is set. The caller (`ProcessReceived`) first lets `DeliverPlaintext`
 copy the plaintext into fresh IOJobs, *then* it performs the MemShift (also when the record
 contained no plaintext). This prevents overwriting the plaintext (which also lives in the
 reassembly buffer).
 
 === 5. Decrypt Does Not Copy
 
-`Decrypt` works directly on the reassembly buffer. The data was already copied there by the
-drain loop. There is no internal copying in `Decrypt` any more.
+`Decrypt` works directly on the reassembly buffer. The data was already copied there by
+`ReadReceived`. There is no internal copying in `Decrypt` any more.
 
 === 6. Reassembly Buffer as Consolidation Layer
 
@@ -201,7 +208,7 @@ mov xdx, pConnection
 | `SDLL_Init` in `NetComConnection.Init`
 
 | Filling
-| `DeliverPlaintext` (from `OnReceivedTLS`) takes fresh IOJobs from the pool, copies the
+| `DeliverPlaintext` (from `ProcessReceived`) takes fresh IOJobs from the pool, copies the
   plaintext into them and calls `IsDataComplete?` / `ProcessData`
 
 | Consumption
@@ -225,9 +232,10 @@ everything was consumed). For ISC/ASC the `pvBuffer` of the EXTRA buffer is not 
 position follows from the end of the input. `KeepExtra` runs *before* `AllocateBuffers`,
 because that one may reallocate the buffer.
 
-`OnReceivedTLS` calls `ProcessHandshakeData` as long as data is consumed. When the state
+`ProcessReceived` calls `ProcessHandshakeData` as long as data is consumed. When the state
 becomes DATA, `FlushPendingTLS` follows and, immediately, the decryption of data that was in
-the buffer after the last handshake message.
+the buffer after the last handshake message. If sending the held-back data aborted the
+connection (state no longer DATA), the processing ends there.
 
 === Handshake Completion and Certificate Validation
 
@@ -235,7 +243,7 @@ On `SEC_E_OK` from ISC/ASC (`@@HandshakeComplete`):
 
 1. `ValidatePeer` checks the peer certificate (fail closed, see "Certificate Validation")
 2. `QueryContextAttributesA(SECPKG_ATTR_STREAM_SIZES)` → `StreamSizes`
-3. `AllocateBuffers`, `dMaxMessageSize` = cbMaximumMessage
+3. `AllocateBuffers`; `SendData` fragments to `StreamSizes.cbMaximumMessage`
 4. State `TLS_STATE_DATA`
 5. `OnHandshakeComplete` – only on the first handshake (`bHandshakeDone`)
 
@@ -296,7 +304,7 @@ Decrypt: SEC_I_RENEGOTIATE
   → pPlaintext = NULL, dPlaintextSize = 0
   → EXTRA data (if any) moved to the start of the buffer
 
-OnReceivedTLS (decrypt loop): GetState == TLS_STATE_HANDSHAKE
+ProcessReceived (decrypt loop): state == TLS_STATE_HANDSHAKE
   → call ProcessHandshakeData immediately (even with 0 bytes!)
   → ISC/ASC may generate a response token → SendToken → QueueSendRaw
   → normal handshake continuation through further WSARecv completions
@@ -317,7 +325,7 @@ renegotiation (after its HelloRequest resp. ClientHello, before its ChangeCipher
 discard such a record without an error, and from `SEC_I_RENEGOTIATE` on `DecryptMessage` returns
 `SEC_E_CONTEXT_EXPIRED` (also when ISC is not called). `TLS_Context.ClassifyHandshakeData` finds
 such records by their content type (23, readable in the record header also when encrypted);
-`ProcessHandshakeData` passes only the records in front of them to ISC/ASC, and `OnReceivedTLS`
+`ProcessHandshakeData` passes only the records in front of them to ISC/ASC, and `ProcessReceived`
 ends the connection with `OnError` + `TLS_RENEGOTIATION_DATA_LOST` instead of losing data silently
 (O42, since `TLS_SChannelContext` C.2.8 / `NetComConnection` C.1.7). Not used for TLS 1.3. For the
 same reason a HelloRequest cannot be ignored.
@@ -340,31 +348,34 @@ Disconnect(SD_SEND or SD_BOTH), only in state TLS_STATE_DATA
   → failure (TLS_SHUTDOWN_FAILED, state = ERROR): immediate shutdown(hSocket, direction),
     DISCONNECTED with dDisconnectError = TLS_SHUTDOWN_FAILED
       ... the peer may still send data, then its close_notify ...
-  → WSARecv completion → OnReceived → OnReceivedTLS
-  → drain loop: peer data into the reassembly buffer
-  → GetState == TLS_STATE_SHUTDOWN and NCC_TLS_SHUTDOWN_PENDING → decrypt loop
+  → WSARecv completion → OnReceived → TLS_Context.ProcessReceived
+  → ReadReceived: peer data into the reassembly buffer
+  → state == TLS_STATE_SHUTDOWN and NCC_TLS_SHUTDOWN_PENDING → decrypt loop
       → application data: DeliverPlaintext as in the DATA state (half-close)
       → SEC_I_CONTEXT_EXPIRED (the peer's close_notify): bCloseNotifyReceived = TRUE
-          → clear NCC_TLS_SHUTDOWN_PENDING, discard the rest of the buffer
-          → shutdown(hSocket, SD_SEND) – send TCP FIN
-          → set NCC_SHUTDOWN_SND_LOCAL
-          → post COMPLETION_KEY_DISCONNECTED (SD_SEND, NO_ERROR)
+          → discard the rest of the buffer
+          → NetComConnection.ShutdownSend(NO_ERROR, SD_SEND):
+              clear NCC_TLS_SHUTDOWN_PENDING
+              shutdown(hSocket, SD_SEND) – send TCP FIN
+              set NCC_SHUTDOWN_SND_LOCAL
+              post COMPLETION_KEY_DISCONNECTED (SD_SEND, NO_ERROR), only once
 ----
 
 === Responder Path (the peer sends close_notify to us)
 
 ----
-WSARecv completion → OnReceived → OnReceivedTLS
+WSARecv completion → OnReceived → TLS_Context.ProcessReceived
   → State == TLS_STATE_DATA → call Decrypt
   → DecryptMessage returns SEC_I_CONTEXT_EXPIRED
   → State = TLS_STATE_SHUTDOWN (in Decrypt)
   → pPlaintext = NULL (no application plaintext)
-  → decrypt loop: GetState == TLS_STATE_SHUTDOWN:
+  → decrypt loop: state == TLS_STATE_SHUTDOWN:
       → TLS_Context.Shutdown (ApplyControlToken(SCHANNEL_SHUTDOWN) + ISC/ASC as in the
                               initiator path: our own close_notify as answer)
-      → shutdown(hSocket, SD_SEND)
-      → set NCC_SHUTDOWN_SND_LOCAL
-      → post COMPLETION_KEY_DISCONNECTED (direction SD_RECEIVE)
+      → NetComConnection.ShutdownSend(NO_ERROR, SD_RECEIVE):
+          shutdown(hSocket, SD_SEND)
+          set NCC_SHUTDOWN_SND_LOCAL
+          post COMPLETION_KEY_DISCONNECTED (direction SD_RECEIVE), only once
 ----
 
 === Important
@@ -388,7 +399,7 @@ WSARecv completion → OnReceived → OnReceivedTLS
 * Never call `Close(TRUE)` directly after `Disconnect`: the RST discards the close_notify that
   was just queued. The supervisor's inactivity timeout only marks such a connection with
   `QueueDestroy`; it is torn down after the peer's answer or after the TLS shutdown timeout.
-* The shutdown state is checked in `OnReceivedTLS` **before** the handshake state, so that
+* The shutdown state is checked in `ProcessReceived` **before** the handshake state, so that
   nothing is passed to `ProcessHandshakeData` by mistake
 * `NCC_TLS_SHUTDOWN_PENDING` distinguishes the initiator path from the responder path
 * In the responder path the close_notify answer is **suppressed** when `NCC_SHUTDOWN_SND_REMOTE`
@@ -422,6 +433,15 @@ Behaviour:
 | `OnError(pConnection, NULL, TLS_DECRYPT_ERROR)`, `QueueDestroy` + `Close(TRUE)`. The TLS
   stream is unusable; before, the connection stayed open until the inactivity timeout.
 
+| `Encrypt` fails in `SendData`
+| State `TLS_STATE_ERROR`, `OnError(pConnection, NULL, TLS_ENCRYPT_ERROR)`, `QueueDestroy` +
+  `Close(TRUE)` (since `TLS_SChannelContext` C.2.13, O40)
+
+| `QueueSendRaw` cannot queue a record completely (send error, out of memory)
+| State `TLS_STATE_ERROR` (no further record), `QueueDestroy` + `Close(TRUE)` unless the
+  connection is closed already. NetCom reported the cause (`OnError` with the WSA code resp.
+  `NCCN_OUT_OF_MEMORY`). Since `TLS_SChannelContext` C.2.13, O40
+
 | `DeliverPlaintext` gets no IOJob (out of memory)
 | `NCCN_OUT_OF_MEMORY`, `QueueDestroy` + `Close(TRUE)`
 
@@ -441,20 +461,130 @@ The FIN path in `OnReceived` (dBytesConsumed == 0) distinguishes three cases:
 
 | `NCC_TLS_SHUTDOWN_PENDING`
 | Initiator path: we sent close_notify, the peer answers with FIN instead of close_notify.
-  Send our own FIN, DISCONNECTED (SD_SEND) with `TLS_TRUNCATED`: the data the peer sent after
-  our close_notify may be incomplete.
+  `ShutdownSend(TLS_TRUNCATED, SD_SEND)`: our own FIN, DISCONNECTED (SD_SEND) with
+  `TLS_TRUNCATED`: the data the peer sent after our close_notify may be incomplete.
 
 | `pTLSContext != NULL` (not PENDING)
 | TLS responder/truncated close: checks whether `NCC_SHUTDOWN_SND_LOCAL` is already set
   (= the close_notify answer was already sent → do nothing). If not: truncated close – the
-  peer sends FIN without close_notify → local shutdown + DISCONNECTED with
-  `dDisconnectError = TLS_TRUNCATED` (only if nothing was posted yet). An incomplete record in
-  the reassembly buffer belongs to this case. During the first handshake additionally
-  `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)` and `QueueDestroy` + `Close`.
+  peer sends FIN without close_notify → `ShutdownSend(TLS_TRUNCATED, SD_RECEIVE)`: local
+  shutdown + DISCONNECTED with `dDisconnectError = TLS_TRUNCATED` (only if nothing was posted
+  yet). An incomplete record in the reassembly buffer belongs to this case. During the first
+  handshake additionally `OnHandshakeFailed` + `OnError(TLS_TRUNCATED)` and `QueueDestroy` +
+  `Close`.
 
 | Neither TLS nor PENDING
 | Non-TLS path: `Disconnect(SD_RECEIVE)` as before.
 |===
+
+[[layer-boundary]]
+== Layer Boundary NetCom / TLS Context
+
+NetCom transports bytes; the TLS context owns everything that depends on the TLS records: the
+reassembly buffer, the record state machine of the receive path (handshake, decryption,
+renegotiation, close_notify) and the fragmentation and encryption of the send path (since
+`TLS_Context` C.2.8, `TLS_SChannelContext` C.2.13, `NetComConnection` C.1.9; O40, O41). NetCom
+knows neither the record format nor the buffers of the context. A second TLS engine (e.g.
+OpenSSL) implements `TLS_Context` and uses the same NetCom methods.
+
+=== NetCom → TLS Context
+
+`NetComConnection` calls these `TLS_Context` methods:
+
+[cols="2,3"]
+|===
+| Method | Called by / purpose
+
+| `ApplyConfig(pConfig)`
+| `Admit`, `OnConnected`: applies the `TLS_Connection_Config` returned by `OnConfigureTLS`
+
+| `StartServerHandshake(pConnection)` / `StartClientHandshake(pConnection)`
+| `Admit` resp. `OnConnected`: starts the handshake
+
+| `SendData(pConnection, pData, dDataSize)`
+| `QueueSend` (state DATA), `FlushPendingTLS`: fragments, encrypts and queues application data;
+  returns the plaintext BYTEs of the records that were queued completely
+
+| `ProcessReceived(pConnection)`
+| `OnReceived` after every receive completion with data (connection CritSect held): processes
+  all received data that is complete
+
+| `Shutdown(pConnection)`
+| `Disconnect` (state DATA): sends close_notify
+
+| `GetState`
+| `QueueSend`, `Disconnect`, `OnError`, the FIN handling, `NetComSupervisor`
+|===
+
+In addition NetCom reads `TLS_Context.bHandshakeDone` (has the first handshake completed?) in
+`OnError`, in the FIN handling and in the supervisor. `Encrypt`, `Decrypt` and
+`ProcessHandshakeData` are still declared in `TLS_Context`, but they are internal methods of the
+engine; NetCom does not call them.
+
+=== TLS Context → NetCom
+
+The context calls these `NetComConnection` methods (in the object definition under "TLS
+internal helpers", not intended for applications):
+
+[cols="2,3"]
+|===
+| Method | Purpose
+
+| `ReadReceived(pDest, dMaxSize)`
+| Copies completed received data in receive order (`RcvIOJobChain` from the front, only
+  `IOF_JOB_COMPLETED`) into the buffer and returns consumed IOJobs to the pool. A partially
+  consumed IOJob stays at the front of the chain. `pDest = NULL` discards all completed data
+  (state ERROR). Returns the number of BYTEs.
+
+| `DeliverPlaintext(pPlain, dSize)`
+| Hands decrypted data to the protocol (`PlaintextChain`, `IsDataComplete?` / `ProcessData`);
+  eax != 0: the connection is being closed
+
+| `QueueSendRaw(pData, dSize)`
+| Sends records and SSPI tokens (handshake, alerts, close_notify) unencrypted
+
+| `FlushPendingTLS`
+| Sends the data held back during the handshake through `SendData` once the state is DATA (also
+  after a renegotiation)
+
+| `ShutdownSend(dResult, dDirection)`
+| Ends the send direction after the close_notify exchange: clears `NCC_TLS_SHUTDOWN_PENDING`,
+  sends the TCP FIN (unless closed), sets `NCC_SHUTDOWN_SND_LOCAL` and posts
+  `COMPLETION_KEY_DISCONNECTED` with result and direction, only once (eax = TRUE if posted by
+  this call). Also used by the FIN handling of `OnReceived`.
+
+| `QueueDestroy`, `Close(TRUE)`
+| Abortive teardown when the TLS stream is unusable (`TLS_SChannelContext.AbortConnection`)
+|===
+
+The context also reads `dFlags` (`NCC_TLS_SHUTDOWN_PENDING`, `NCC_SHUTDOWN_SND_REMOTE`,
+`NCC_CLOSED`) and calls the protocol through `pProtocol` (`OnHandshakeComplete`,
+`OnHandshakeFailed`, `OnError`). All these calls run with the connection CritSect held; the
+helpers enter the (recursive) CritSect themselves as well.
+
+=== ProcessReceived
+
+`TLS_SChannelContext.ProcessReceived` repeats the following steps until a pass brings no new
+data:
+
+. `ReadReceived` into the free part of the reassembly buffer (a full buffer is processed first,
+  so a large IOJob never blocks the stream)
+. Dispatch on the state:
+  * `TLS_STATE_HANDSHAKE`: `ProcessHandshakeData` as long as data is consumed; when the state
+    becomes DATA: `FlushPendingTLS`, then decrypt at once
+  * `TLS_STATE_DATA`: `Decrypt` every complete record, `DeliverPlaintext`, then the deferred
+    EXTRA shift; after `SEC_I_RENEGOTIATE` `ProcessHandshakeData` once (also with 0 BYTEs)
+  * `TLS_STATE_SHUTDOWN`: with `NCC_TLS_SHUTDOWN_PENDING` decrypt until the peer's close_notify
+    (half-close), otherwise ignore the data
+  * `TLS_STATE_ERROR`: discard the received data (`ReadReceived(NULL, 0)`)
+
+=== SendData: Failure Semantics
+
+A record that cannot be encrypted or queued completely breaks the record sequence: its sequence
+number is used up, the peer would see a damaged or missing record. `SendData` therefore sets the
+state to `TLS_STATE_ERROR` (no further record is sent, `QueueSend` returns 0 from then on) and
+aborts the connection (section "Errors in the Data Path"). Before (`QueueSendTLS`), the
+connection stayed open with a broken record stream.
 
 == Session Cache
 

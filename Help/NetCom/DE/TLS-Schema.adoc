@@ -1,6 +1,6 @@
 = TLS-NetCom Entwickler-Schema
 :author: ObjAsm
-:revdate: 2026-12-03
+:revdate: 2026-12-04
 :toc:
 
 == Zweck
@@ -227,8 +227,8 @@ OCall [xsi].Client::NetComEngine.AcquireConnection, [xsi].pConnection, [xsi].dCo
   OCall [xsi].Client::NetComEngine.ReleaseConnection, [xsi].pConnection
 .endif
 
-; Das Framework verschlüsselt automatisch via QueueSendTLS:
-;   Klartext → TLS_Context.Encrypt → Ciphertext → WSASend
+; Das Framework verschlüsselt automatisch via TLS_Context.SendData:
+;   Klartext → Encrypt je Record → Ciphertext → QueueSendRaw → WSASend
 ----
 
 Verhalten je nach TLS-Zustand:
@@ -250,7 +250,7 @@ Erreicht die Queue `dSndHighWtrMrk` IOJobs, wird `NCC_SND_QUEUE_HIGH` gesetzt, u
 [WSARecv Completion]
   |
   v
-[Framework: OnReceivedTLS → Decrypt → PlaintextChain]
+[Framework: TLS_Context.ProcessReceived → Decrypt → PlaintextChain]
   |
   v
 Protocol.IsDataComplete?(pConnection, pIOJob)   ← Prüfen ob Nachricht komplett
@@ -496,7 +496,8 @@ MethodEnd
 
 | Verschlüsselung fehlgeschlagen
 | `TLS_ENCRYPT_ERROR` (111111132)
-| `EncryptMessage` fehlgeschlagen (interner SChannel-Fehler)
+| `EncryptMessage` fehlgeschlagen (interner SChannel-Fehler). Die Verbindung wird sofort abortiv
+  abgebaut, die Record-Folge ist zerstört.
 
 | Entschlüsselung fehlgeschlagen
 | `TLS_DECRYPT_ERROR` (111111133)
@@ -692,11 +693,11 @@ ConnectTo(Protocol, Addr)
   |                          +- Protocol.OnConnected
   |                          |                                    <-- [Server Hello + Cert]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS
+  |                          +- ProcessReceived
   |                          |   +- ProcessHandshakeData -----------> [Key Exchange + Finished]
   |                          |                                    <-- [Finished]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS
+  |                          +- ProcessReceived
   |                          |   +- ProcessHandshakeData
   |                          |       +- Handshake komplett!
   |                          |           +- CertValidator.ValidateEx
@@ -705,11 +706,11 @@ ConnectTo(Protocol, Addr)
   |   <-- PostMessage -------+ (UI-Thread kann jetzt senden)
   |                          |
 QueueSend(pData, dSize) -----+
-  |                          +- QueueSendTLS
+  |                          +- TLS_Context.SendData
   |                          |   +- Encrypt -> WSASend -------------> [Application Data]
   |                          |                                    <-- [Application Data]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS -> Decrypt
+  |                          +- ProcessReceived -> Decrypt
   |                          |   +- PlaintextChain
   |                          |       +- Protocol.ProcessData
   |                          |
@@ -749,11 +750,11 @@ StartListening(5, Protocol)
   |                          +- [neuer Acceptor]
   |                          |                                    <-- [Client Hello]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS
+  |                          +- ProcessReceived
   |                          |   +- ProcessHandshakeData -----------> [Server Hello + Cert]
   |                          |                                    <-- [Key Exchange + Finished]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS
+  |                          +- ProcessReceived
   |                          |   +- ProcessHandshakeData -----------> [Finished]
   |                          |       +- Handshake komplett!
   |                          |           +- Protocol.OnHandshakeComplete
@@ -767,7 +768,7 @@ ConnectionsDisconnect -------+
   |                          +- TLS_Context.Shutdown ---------------> [close_notify]
   |                          |                                    <-- [close_notify]
   |                          <- IOCP Completion --------------------
-  |                          +- OnReceivedTLS (SHUTDOWN)
+  |                          +- ProcessReceived (SHUTDOWN)
   |                          |   +- shutdown(SD_SEND) --------------> [FIN]
   |                          +- Protocol.OnDisconnected
   |                          +- Protocol.OnClosed

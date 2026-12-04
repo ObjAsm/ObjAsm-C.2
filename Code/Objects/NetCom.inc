@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      NetCom.inc
 ; Author:     G. Friedrich
-; Version:    C.1.2
+; Version:    C.1.3
 ; Purpose:    ObjAsm object cluster. Support of NetCom objects.
 ; Links:      - http://www.codeproject.com/KB/IP/jbsocketserver3.aspx
 ;             - http://msdn.microsoft.com/en-us/library/ms741394(VS.85).aspx
@@ -39,6 +39,11 @@
 ;
 ;             ServiceNames: look at %WINDIR%\system32\drivers\etc\services
 ;
+;             Version C.1.3, December 2026
+;               - NetComConnection: the TLS record handling is done by the TLS context
+;                 (TLS_Context.SendData / ProcessReceived); QueueSendTLS and OnReceivedTLS
+;                 removed, new ReadReceived (received data for the TLS context) and ShutdownSend
+;                 (TCP side of the TLS shutdown).
 ;             Version C.1.2, November 2026
 ;               - TLS_Context is included as definition only (VirtualObjects: no code, no
 ;                 templates) unless the application loaded it before NetCom. NetCom without TLS
@@ -492,12 +497,12 @@ Object NetComConnection, NetComConnectionID, Primer
   StaticMethod    PauseReceive
   StaticMethod    ResumeReceive
 
-  ; TLS internal helpers (not intended for external use)
-  StaticMethod    OnReceivedTLS,      PIOJOB            ; TLS state-machine for received data
-  StaticMethod    QueueSendTLS,       POINTER, DWORD    ; TLS encrypt and send
-  StaticMethod    QueueSendRaw,       POINTER, DWORD    ; Unencrypted send (non-TLS data, TLS tokens)
+  ; TLS internal helpers, called by the TLS context (not intended for external use)
+  StaticMethod    QueueSendRaw,       POINTER, DWORD    ; Unencrypted send (non-TLS data, TLS records)
   StaticMethod    FlushPendingTLS                       ; Encrypt+send data queued during handshake
+  StaticMethod    ReadReceived,       POINTER, DWORD    ; Received data in order -> buffer (NULL = discard)
   StaticMethod    DeliverPlaintext,   POINTER, DWORD    ; Hand decrypted data to the protocol
+  StaticMethod    ShutdownSend,       DWORD, DWORD      ; FIN + OnDisconnected(dResult, dDirection) once
 
   ;Networking stuff
   DefineVariable  dFlags,             DWORD,            0     ; NCC_xxx

@@ -28,8 +28,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 |===
 | ID | Thema | Status | Details
 
-| O40 | Senden: Record-Fragmentierung und Encrypt in den TLS-Kontext | Geplant | <<o40>>
-| O41 | Empfangen: TLS-State-Machine aus `OnReceivedTLS` in den TLS-Kontext | Geplant | <<o41>>
 | O37 | Handle-Modell: Verbindungen nur über die ID | Offen | <<o37>>
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
@@ -42,52 +40,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Renegotiation ablehnen | Idee | <<features>>
 | –   | OpenSSL als zweite TLS-Engine | Idee | <<features>>
 |===
-
-== Bibliotheks-Struktur (NetCom und TLS)
-
-Ziel: NetCom kennt nur noch die abstrakte Schnittstelle `TLS_Context`; alles, was TLS-spezifisch
-ist, liegt in der TLS-Schicht. Seit O38/O39 enthält NetCom keinen Code der TLS-Klassen mehr, aber
-`NetComConnection` enthält noch die TLS-Datenpfade (rund 2 KB Code in 64 Bit).
-
-[[o40]]
-=== O40 – Senden: `QueueSendTLS` in den TLS-Kontext (Geplant)
-
-`NetComConnection.QueueSendTLS` zerlegt Klartext in Records von höchstens `dMaxMessageSize` Byte,
-ruft `TLS_Context.Encrypt` auf und sendet jeden Record mit einer eigenen IOJob-Schleife, einer
-Kopie von `QueueSendRaw`.
-
-Vorgesehen: eine Methode im TLS-Kontext (z. B. `SendData(pConn, pData, dSize)`), die fragmentiert,
-verschlüsselt und jeden Record über `NetComConnection.QueueSendRaw` sendet; die doppelte
-IOJob-Schleife entfällt. Zu klären: Rückgabewert bei teilweise gesendetem Record (Umrechnung auf
-Klartext-Byte), die `NCC_CLOSED`-Prüfung in `QueueSendRaw`, der Fehlerpfad (`OnError` mit
-`TLS_ENCRYPT_ERROR`); `FlushPendingTLS` und `QueueSend` rufen die neue Methode auf. Am besten
-zusammen mit O41.
-
-[[o41]]
-=== O41 – Empfangen: TLS-State-Machine in den TLS-Kontext (Geplant)
-
-`NetComConnection.OnReceivedTLS` mischt NetCom-Interna (IOJobs aus der `RcvIOJobChain` in den
-Reassembly-Buffer umfüllen, IOJob-Pool, TCP-Shutdown und DISCONNECTED-Completion) mit der
-TLS-State-Machine (Handshake- und Decrypt-Schleife, verzögerter EXTRA-Shift, Renegotiation und
-TLS-1.3-Post-Handshake-Nachrichten). Dabei greift NetCom direkt auf die Reassembly-Felder des
-Kontexts zu und gibt deren Aufbau jeder TLS-Implementierung vor.
-
-Vorgesehen:
-
-* Umfüllen der IOJobs und die TCP-Seite des Shutdowns bleiben in NetCom (neue
-  NetComConnection-Methode, die die TLS-Schicht aufruft).
-* Handshake- und Decrypt-Schleifen wandern in den TLS-Kontext (z. B. `ProcessReceived(pConn)`,
-  ruft `DeliverPlaintext` und `FlushPendingTLS` zurück); danach werden die Reassembly-Felder
-  intern.
-* Der Code kann nur nach `TLS_SChannelContext` oder in eine Zwischenklasse: `TLS_Context` wird
-  vor NetCom geladen und darf `NetComConnection` nicht kennen.
-* `DeliverPlaintext` und `FlushPendingTLS` bleiben in NetCom (Zustellung an das Protokoll,
-  IOJob-Verwaltung).
-
-Das ist der fehleranfälligste Teil der Schicht (Reihenfolge, Puffer-Besitz, Zustandswechsel):
-eigener PR mit vollständiger Testrunde (Truncation, Half-Close, Mutual Auth, Client gegen Server,
-Garbage-Record, Durchsatz, SRPS). O40/O41 sind die Vorarbeit für weitere TLS-Engines (siehe
-Proposal OpenSSL).
 
 == NetCom-Anwendungsschnittstelle
 
@@ -185,7 +137,8 @@ schon ab.
 
 | OpenSSL als zweite TLS-Engine
 | Idee
-| `Proposals/OpenSSLEngine-Proposal.adoc`. Großes Teilprojekt; O40/O41 vorher umsetzen.
+| `Proposals/OpenSSLEngine-Proposal.adoc`. Großes Teilprojekt; die Vorarbeit (Datenpfad im
+  TLS-Kontext, O40/O41) ist umgesetzt.
 |===
 
 [[done]]
@@ -219,6 +172,9 @@ Zur Einordnung der Proposals:
   passender EKU und privatem Schlüssel mit dem spätesten `NotAfter`; `GetServerCert` bekommt eine
   geprüfte, klein geschriebene Kopie des SNI-Namens (O20, Teil 1): `API.adoc`, Abschnitt
   „Server-Zertifikats-Provider“.
+* Record-Verarbeitung im TLS-Kontext (`TLS_Context.SendData` / `ProcessReceived`), NetCom ohne
+  Zugriff auf den Reassembly-Buffer (O40, O41): `TLS-Architecture.adoc`, Abschnitt
+  „Schichtgrenze NetCom / TLS-Kontext“.
 
 == Vorgehen bei Änderungen
 

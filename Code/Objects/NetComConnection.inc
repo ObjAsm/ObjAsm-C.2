@@ -1,9 +1,18 @@
 ; ==================================================================================================
 ; Title:      NetComConnection.inc
 ; Author:     G. Friedrich
-; Version:    C.1.8
+; Version:    C.1.9
 ; Purpose:    ObjAsm support of NetComConnection objects.
-; Notes:      Version C.1.8, December 2026
+; Notes:      Version C.1.9, December 2026
+;               - The TLS record handling moved into the TLS context: QueueSend and
+;                 FlushPendingTLS call TLS_Context.SendData (QueueSendTLS removed), OnReceived
+;                 calls TLS_Context.ProcessReceived (OnReceivedTLS removed). NetCom no longer
+;                 accesses the reassembly buffer of the context.
+;               - New ReadReceived: moves completed received data in receive order out of the
+;                 RcvIOJobChain (TLS context reads its input with it).
+;               - New ShutdownSend: TCP shutdown of the send direction and OnDisconnected once
+;                 (end of a TLS shutdown, FIN of the peer on a TLS connection).
+;             Version C.1.8, December 2026
 ;               - Close(FALSE) shuts the send direction down before closesocket: closesocket
 ;                 resets the connection while a receive is pending (NetCom keeps one outstanding),
 ;                 and the RST discarded data the peer had not read yet, e.g. a TLS alert.
@@ -277,7 +286,7 @@ Method NetComConnection.Disconnect, uses xsi, dDirection:DWORD
     .endif
 
     ; === TLS: Graceful close_notify ===
-    ; Serialized with OnReceivedTLS / QueueSend (same security context, recursive CritSect)
+    ; Serialized with the TLS receive path / QueueSend (same security context, recursive CritSect)
     .if [xsi].pTLSContext != NULL && dDirection != SD_RECEIVE
       OCall [xsi].pTLSContext::TLS_Context.GetState
       .if eax == TLS_STATE_DATA
@@ -286,7 +295,8 @@ Method NetComConnection.Disconnect, uses xsi, dDirection:DWORD
           BitSet [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
           invoke GetSystemTimeAsFileTime, addr [xsi].LastTime
           ; No TCP shutdown yet: received data is still delivered until the peer's close_notify
-          ; (half-close), then OnReceivedTLS shuts down; the supervisor aborts after a timeout.
+          ; (half-close), then the TLS context shuts down (TLS_Context.ProcessReceived ->
+          ; ShutdownSend); the supervisor aborts after a timeout.
           jmp @@Exit
         .endif
         ; No close_notify could be sent: TCP shutdown below (the peer sees a FIN without
@@ -863,45 +873,22 @@ Method NetComConnection.OnReceived, uses xbx xdi xsi, pIOJob:PIOJOB
 
     ; We sent close_notify (Disconnect) and the peer answered with a FIN instead of its own
     ; close_notify: data it sent after our close_notify (half-close) can be missing, so this is
-    ; TLS_TRUNCATED too. A peer close_notify would have completed the shutdown in OnReceivedTLS.
+    ; TLS_TRUNCATED too. A peer close_notify would have completed the shutdown in
+    ; TLS_Context.ProcessReceived.
     .ifBitSet [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
-      BitClr [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
-      .ifBitClr [xsi].dFlags, NCC_CLOSED
-        invoke shutdown, [xsi].hSocket, SD_SEND         ; Our close_notify is out, FIN follows
-      .endif
-      BitSet [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
-      .ifBitClr [xsi].dFlags, NCC_DISCONNECT_POSTED
-        BitSet [xsi].dFlags, NCC_DISCONNECT_POSTED
-        mov [xsi].dDisconnectError, TLS_TRUNCATED
-        mov [xsi].dDisconnectDirection, SD_SEND          ; We initiated it
-        mov xcx, [xsi].pOwner                           ; xcx -> NetComConnectionPool
-        mov xax, [xcx].$Obj(NetComConnectionPool).pOwner ; xax -> NetComEngine
-        invoke PostQueuedCompletionStatus, [xax].$Obj(NetComEngine).hIOCP, \
-               0, COMPLETION_KEY_DISCONNECTED, xsi
-      .endif
+      OCall xsi.ShutdownSend, TLS_TRUNCATED, SD_SEND    ; We initiated it, our FIN follows
 
     .elseif [xsi].pTLSContext != NULL
       .ifBitSet [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
-        ; Our send side is already shut down (close_notify answered in OnReceivedTLS, or a local
-        ; Disconnect): this FIN completes the shutdown sequence, nothing more to do.
+        ; Our send side is already shut down (close_notify answered by the TLS context, or a
+        ; local Disconnect): this FIN completes the shutdown sequence, nothing more to do.
       .else
         ; FIN without close_notify: the peer ended the TLS stream without its authenticated end
         ; marker. Data can be missing (truncation attack, or a peer that skips close_notify), a
         ; partial record in the reassembly buffer is dropped. Shut down our side as well.
-        .ifBitClr [xsi].dFlags, NCC_CLOSED
-          invoke shutdown, [xsi].hSocket, SD_SEND
-          BitSet [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
-        .endif
-        ; Reported only if this FIN is the first sign of the end (no Close/Disconnect before)
-        .ifBitClr [xsi].dFlags, NCC_DISCONNECT_POSTED
-          BitSet [xsi].dFlags, NCC_DISCONNECT_POSTED
-          mov [xsi].dDisconnectError, TLS_TRUNCATED       ; OnDisconnected dResult
-          mov [xsi].dDisconnectDirection, SD_RECEIVE
-          mov xcx, [xsi].pOwner                         ; xcx -> NetComConnectionPool
-          mov xax, [xcx].$Obj(NetComConnectionPool).pOwner  ; xax -> NetComEngine
-          invoke PostQueuedCompletionStatus, [xax].$Obj(NetComEngine).hIOCP, \
-                 0, COMPLETION_KEY_DISCONNECTED, xsi
-
+        ; Reported only if this FIN is the first sign of the end (no Close/Disconnect before).
+        OCall xsi.ShutdownSend, TLS_TRUNCATED, SD_RECEIVE
+        .if eax != FALSE                                ; OnDisconnected posted now
           ; FIN during the initial handshake: the handshake failed. DISCONNECTED is already
           ; posted, so a Close in the callbacks cannot replace its result.
           mov xcx, [xsi].pTLSContext
@@ -931,13 +918,17 @@ Method NetComConnection.OnReceived, uses xbx xdi xsi, pIOJob:PIOJOB
 
     ; === TLS Dispatch ===
     .if [xsi].pTLSContext != NULL
-      ; The next receive is queued before the TLS processing. OnReceivedTLS drains only completed
+      ; The next receive is queued before the TLS processing. ReadReceived moves only completed
       ; IOJobs, so a receive that completes synchronously cannot be consumed too early.
       ; While the receive is paused, ResumeReceive queues it later.
       .ifBitClr [xsi].dFlags, NCC_CLOSED or NCC_QUEUE_DESTROY
         OCall xsi.QueueReceive                          ; Only if not paused and none pending
       .endif
-      OCall xsi.OnReceivedTLS, pIOJob
+      ; TLS record state machine (handshake, decryption, close_notify) of the TLS context. It
+      ; reads the data with ReadReceived and delivers the plaintext with DeliverPlaintext.
+      invoke EnterCriticalSection, [xsi].pCritSect
+      OCall [xsi].pTLSContext::TLS_Context.ProcessReceived, xsi
+      invoke LeaveCriticalSection, [xsi].pCritSect
       OCall xsi.CheckRcvLimit                           ; Abort if too much data is unconsumed
       ExitMethod
     .endif
@@ -1311,13 +1302,13 @@ MethodEnd
 ; Purpose:    Copy the information pointed to by pData to the send buffers and queue a
 ;             Send operation on each one.
 ;             With TLS, application data is NEVER sent unencrypted:
-;               - TLS_STATE_DATA:            encrypted via QueueSendTLS.
+;               - TLS_STATE_DATA:            encrypted via TLS_Context.SendData.
 ;               - TLS_STATE_NONE/HANDSHAKE:  copied to PendingSendChain and sent encrypted as soon
 ;                                            as the handshake has completed (FlushPendingTLS).
 ;               - TLS_STATE_SHUTDOWN/ERROR:  rejected (0 BYTEs queued).
 ;             All TLS send operations are serialized with the connection CritSect (shared
 ;             encryption buffer, record sequence). The CritSect is recursive, so calls from
-;             protocol callbacks running inside OnReceivedTLS are safe.
+;             protocol callbacks running inside TLS_Context.ProcessReceived are safe.
 ; Arguments:  Arg1: -> Data buffer.
 ;             Arg2: Data size in BYTEs.
 ; Return:     eax = Number of queued BYTEs.
@@ -1337,7 +1328,7 @@ Method NetComConnection.QueueSend, uses xbx xdi xsi, pData:POINTER, dSize:DWORD
       ; Data held back during the handshake goes first to preserve the byte order
       OCall xsi.FlushPendingTLS
       .ifBitClr [xsi].dFlags, NCC_SND_PAUSED            ; Backpressure check before encryption
-        OCall xsi.QueueSendTLS, pData, dSize
+        OCall [xsi].pTLSContext::TLS_Context.SendData, xsi, pData, dSize
         mov dResult, eax
       .endif
 
@@ -1394,7 +1385,8 @@ MethodEnd
 ; Method:     NetComConnection.QueueSendRaw
 ; Purpose:    Copy the information pointed to by pData to the send buffers and queue a
 ;             Send operation on each one, WITHOUT any TLS processing.
-;             Used for non-TLS connections and by TLS_Context for handshake/shutdown tokens.
+;             Used for non-TLS connections and by TLS_Context for handshake/shutdown tokens and
+;             encrypted records (SendData).
 ;             Stops only after Close (NCC_CLOSED); NCC_SND_PAUSED is checked by QueueSend.
 ; Arguments:  Arg1: -> Data buffer.
 ;             Arg2: Data size in BYTEs.
@@ -1457,11 +1449,13 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     NetComConnection.FlushPendingTLS
 ; Purpose:    Encrypts and sends all plaintext that was held back in PendingSendChain while the
-;             TLS handshake was in progress. Ignores NCC_SND_PAUSED (this data was already
-;             accepted by QueueSend).
+;             TLS handshake was in progress (TLS_Context.SendData). Ignores NCC_SND_PAUSED (this
+;             data was already accepted by QueueSend). Called by QueueSend and by the TLS context
+;             when a handshake has completed (also after a renegotiation).
 ; Arguments:  None.
 ; Return:     Nothing.
 ; Note:       Must be called with the connection CritSect held and TLS state = TLS_STATE_DATA.
+;             If sending fails, the rest is discarded (SendData returns 0 in TLS_STATE_ERROR).
 
 Method NetComConnection.FlushPendingTLS, uses xbx xdi xsi
   local pFreeJob:PIOJOB, pBuf:POINTER, dLen:DWORD
@@ -1478,310 +1472,110 @@ Method NetComConnection.FlushPendingTLS, uses xbx xdi xsi
     mov xax, pFreeJob
     lea xax, [xax].IOJOB.pNextItem
     SDLL_Remove xax, xcx, xdx
-    OCall xsi.QueueSendTLS, pBuf, dLen
+    OCall [xsi].pTLSContext::TLS_Context.SendData, xsi, pBuf, dLen
     mov xcx, [xsi].pOwner
     OCall [xcx].$Obj(NetComConnectionPool).pIOJobPool::NetComIOJobPool.FreeItem, pFreeJob
   .endw
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
-; Method:     NetComConnection.OnReceivedTLS
-; Purpose:    Chain-based TLS receive processing. Iterates the RcvIOJobChain from the front,
-;             copies completed IOJobs sequentially into the TLS_Context reassembly buffer,
-;             and invokes the appropriate SSPI operation based on TLS state.
-;             This design guarantees correct ordering regardless of IOCP completion delivery order.
-;             The method cycles until no further progress is possible:
-;               - IOJobs are drained partially if the reassembly buffer is (almost) full, so a
-;                 large IOJob can never block the stream.
-;               - All complete handshake messages / TLS records in the buffer are processed,
-;                 not only the first one.
-;               - Data following the last handshake message (SECBUFFER_EXTRA) is decrypted
-;                 immediately after the handshake has completed.
-; Arguments:  Arg1: -> IOJOB (the IOJob that just completed - used only as trigger).
-; Return:     Nothing.
-; Note:       Called only when pTLSContext != NULL. CritSect is entered/left internally.
+; Method:     NetComConnection.ReadReceived
+; Purpose:    Moves received data of a TLS connection out of the RcvIOJobChain; the TLS context
+;             reads its input with it (TLS_Context.ProcessReceived). Only consecutive completed
+;             IOJobs from the front of the chain are read, so the data keeps the order of the
+;             receive calls, independent of the completion order. An IOJob that does not fit
+;             completely is consumed partially, the rest stays in the chain for the next call;
+;             consumed IOJobs go back to the pool.
+; Arguments:  Arg1: -> Destination buffer, or NULL to discard all completed received data.
+;             Arg2: Destination buffer size in BYTEs (ignored with NULL).
+; Return:     eax = Number of BYTEs copied (discarded).
+; Note:       Called by the TLS context with the connection CritSect held.
 
-Method NetComConnection.OnReceivedTLS, uses xbx xdi xsi, pIOJob:PIOJOB
-  local pPlaintext:POINTER, dPlaintextSize:DWORD, dShutdownDir:DWORD
-  local pTLSCtx:POINTER, pFreeJob:PIOJOB
-  local dCopied:DWORD, dChunk:DWORD, dBefore:DWORD, bFirstPass:DWORD, dDeliverResult:DWORD
+Method NetComConnection.ReadReceived, uses xbx xdi xsi, pDest:POINTER, dMaxSize:DWORD
+  local dCopied:DWORD, dChunk:DWORD, pItem:PIOJOB
 
   SetObject xsi
   invoke EnterCriticalSection, [xsi].pCritSect
-
-  ; Cache TLS context pointer
-  mov xax, [xsi].pTLSContext
-  mov pTLSCtx, xax
-  mov bFirstPass, TRUE
-
-@@Cycle:
-  ; --- Step 1: Drain completed IOJobs from the Chain into the Reassembly Buffer ---
-  ; Iterate chain from the front. Only process consecutive completed IOJobs.
-  ; Stop at the first non-completed IOJob (preserves ordering guarantee).
-  ; If an IOJob does not fit completely, copy what fits and keep the rest in the IOJob.
   mov dCopied, 0
-  lea xdi, [xsi].RcvIOJobChain                          ; xdi = Sentinel
-  mov xbx, [xdi].SDLL_SENTINEL.pFirstItem               ; xbx = first chain item (SDLL_ITEM ptr)
+  lea xdi, [xsi].RcvIOJobChain                          ; xdi -> Sentinel
+  mov xbx, [xdi].SDLL_SENTINEL.pFirstItem               ; xbx -> first chain item (SDLL_ITEM)
   .while xbx != xdi
-    lea xcx, [xbx - IOJOB_HEADER_SIZE]                  ; xcx -> IOJOB
-    mov pFreeJob, xcx
+    lea xcx, [xbx - IOJOB_HEADER_SIZE]                  ; xcx -> IOJob
+    mov pItem, xcx
     .ifBitClr [xcx].IOJOB.wFlags, IOF_JOB_COMPLETED
       .break                                            ; Not yet completed - stop here
     .endif
-
-    ; Determine how many BYTEs fit into the reassembly buffer
-    mov xdx, pTLSCtx
-    .break .if [xdx].$Obj(TLS_Context).pReassemblyBuffer == NULL
-    mov eax, [xdx].$Obj(TLS_Context).dReassemblyCapacity
-    sub eax, [xdx].$Obj(TLS_Context).dReassemblyUsed
-    .break .if eax == 0                                 ; Buffer full - process first
-    .if eax > [xcx].IOJOB.dBytesConsumed
-      mov eax, [xcx].IOJOB.dBytesConsumed
+    mov eax, [xcx].IOJOB.dBytesConsumed
+    .if pDest != NULL
+      ; Copy what fits into the destination
+      mov edx, dMaxSize
+      sub edx, dCopied                                  ; edx = free space left
+      .break .if edx == 0
+      .if eax > edx
+        mov eax, edx
+      .endif
+      mov dChunk, eax
+      mov xax, pDest
+      mov edx, dCopied
+      add xax, xdx                                      ; xax -> destination
+      mov xdx, [xcx].IOJOB.WSABuf.buf                   ; xdx -> source
+      invoke MemClone, xax, xdx, dChunk
+      mov eax, dChunk
     .endif
-    mov dChunk, eax
-
-    ; Copy IOJob data into reassembly buffer at current offset
-    mov xax, [xdx].$Obj(TLS_Context).pReassemblyBuffer
-    mov edx, [xdx].$Obj(TLS_Context).dReassemblyUsed
-    add xax, xdx                                        ; xax = destination
-    mov xdx, [xcx].IOJOB.WSABuf.buf                     ; xdx = source
-    invoke MemClone, xax, xdx, dChunk
-
-    ; Update dReassemblyUsed
-    mov xdx, pTLSCtx
-    mov eax, dChunk
-    add [xdx].$Obj(TLS_Context).dReassemblyUsed, eax
     add dCopied, eax
 
-    mov xcx, pFreeJob
+    mov xcx, pItem
     .if eax == [xcx].IOJOB.dBytesConsumed
       ; IOJob completely consumed: remove it from the chain and return it to the pool
-      mov xbx, [xbx].SDLL_ITEM.pNextItem                ; Advance xbx to next BEFORE removing
+      mov xbx, [xbx].SDLL_ITEM.pNextItem                ; Advance xbx BEFORE removing
       lea xax, [xcx].IOJOB.pNextItem                    ; xax -> SDLL_ITEM of this IOJob
       SDLL_Remove xax, xdx, xcx
       mov xcx, [xsi].pOwner
-      OCall [xcx].$Obj(NetComConnectionPool).pIOJobPool::NetComIOJobPool.FreeItem, pFreeJob
+      OCall [xcx].$Obj(NetComConnectionPool).pIOJobPool::NetComIOJobPool.FreeItem, pItem
     .else
-      ; IOJob partially consumed: keep the remainder for the next cycle
+      ; IOJob partially consumed: keep the remainder for the next call
       add [xcx].IOJOB.WSABuf.buf, xax
       sub [xcx].IOJOB.dBytesConsumed, eax
       .break
     .endif
   .endw
-
-  ; Stop when a further cycle brought no new data
-  .if dCopied == 0 && bFirstPass == FALSE
-    jmp @@Done
-  .endif
-  mov bFirstPass, FALSE
-
-  ; --- Step 2: Process accumulated data based on TLS state ---
-  OCall pTLSCtx::TLS_Context.GetState
-  DbgDec eax, "TLS State"
-
-  .if eax == TLS_STATE_SHUTDOWN
-    ; --- TLS Shutdown in progress ---
-    ; ISC/ASC cannot process shutdown records - do NOT call ProcessHandshakeData.
-    ; We sent close_notify and wait for the peer's: until then the peer may still send
-    ; application data (half-close, RFC 8446 6.1). Keep decrypting; the decrypt loop completes
-    ; the shutdown when the peer's close_notify arrives (TLS_Context.bCloseNotifyReceived).
-    .ifBitSet [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
-      jmp @@DecryptLoop
-    .endif
-    ; The peer's close_notify was processed already: data received after it is ignored
-    mov xbx, pTLSCtx
-    mov [xbx].$Obj(TLS_Context).dReassemblyUsed, 0
-    jmp @@Done
-
-  .elseif eax == TLS_STATE_HANDSHAKE
-    jmp @@HandshakeLoop
-
-  .elseif eax == TLS_STATE_DATA
-    jmp @@DecryptLoop
-
-  .elseif eax == TLS_STATE_ERROR
-    ; --- Error state: flush remaining chain IOJobs (error was already reported) ---
-    lea xdi, [xsi].RcvIOJobChain
-    mov xbx, [xdi].SDLL_SENTINEL.pFirstItem
-    .while xbx != xdi
-      lea xcx, [xbx - IOJOB_HEADER_SIZE]
-      mov xbx, [xbx].SDLL_ITEM.pNextItem
-      .ifBitSet [xcx].IOJOB.wFlags, IOF_JOB_COMPLETED
-        mov pFreeJob, xcx
-        lea xax, [xcx].IOJOB.pNextItem
-        SDLL_Remove xax, xcx, xdx
-        mov xdx, [xsi].pOwner
-        OCall [xdx].$Obj(NetComConnectionPool).pIOJobPool::NetComIOJobPool.FreeItem, pFreeJob
-      .endif
-    .endw
-    mov xbx, pTLSCtx
-    mov [xbx].$Obj(TLS_Context).dReassemblyUsed, 0
-  .endif
-  jmp @@Done                                            ; TLS_STATE_ERROR / TLS_STATE_NONE
-
-
-  ; ==========================================================================================
-  ; Handshake: process all complete handshake messages that are in the reassembly buffer
-  ; ==========================================================================================
-@@HandshakeLoop:
-  mov xbx, pTLSCtx
-  mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-  .if eax == 0
-    jmp @@Cycle                                         ; Need more data
-  .endif
-  mov dBefore, eax
-  ; TLS 1.2 renegotiation: SChannel cannot deliver application data that the peer sends during
-  ; the renegotiation handshake (ISC/ASC discard it silently, DecryptMessage refuses it).
-  ; End the connection instead of losing data (TLS_Context.ClassifyHandshakeData).
-  OCall pTLSCtx::TLS_Context.ClassifyHandshakeData, \
-        [xbx].$Obj(TLS_Context).pReassemblyBuffer, dBefore
-  .if eax == TLS_HSDATA_APPDATA
-    OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_RENEGOTIATION_DATA_LOST
-    OCall xsi.QueueDestroy
-    OCall xsi.Close, TRUE
-    jmp @@Done
-  .endif
-  mov xbx, pTLSCtx
-  OCall pTLSCtx::TLS_Context.ProcessHandshakeData, \
-        [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
-        [xbx].$Obj(TLS_Context).dReassemblyUsed, xsi
-
-@@AfterHandshakeStep:
-  OCall pTLSCtx::TLS_Context.GetState
-  .if eax == TLS_STATE_DATA
-    ; Handshake complete: send held-back application data, then decrypt what followed
-    ; the last handshake message (SECBUFFER_EXTRA was moved to the buffer start)
-    OCall xsi.FlushPendingTLS
-    jmp @@DecryptLoop
-  .elseif eax == TLS_STATE_HANDSHAKE
-    mov xbx, pTLSCtx
-    mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-    .if eax != 0
-      .if eax != dBefore
-        jmp @@HandshakeLoop                             ; Progress made, more data left
-      .endif
-      ; No progress: application data of a renegotiation in front ends the connection
-      OCall pTLSCtx::TLS_Context.ClassifyHandshakeData, \
-            [xbx].$Obj(TLS_Context).pReassemblyBuffer, dBefore
-      .if eax == TLS_HSDATA_APPDATA
-        jmp @@HandshakeLoop
-      .endif
-    .endif
-    jmp @@Cycle                                         ; Incomplete message - need more data
-  .endif
-  jmp @@Done                                            ; Handshake failed (already reported)
-
-
-  ; ==========================================================================================
-  ; Data phase: decrypt all complete TLS records that are in the reassembly buffer
-  ; ==========================================================================================
-@@DecryptLoop:
-  mov xbx, pTLSCtx
-  mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-  DbgDec eax, "DATA: ResBuf"
-  .if eax == 0
-    jmp @@Cycle                                         ; No data to process
-  .endif
-  mov dBefore, eax
-  ; Clear deferred extra before Decrypt (will be set if EXTRA data exists)
-  mov [xbx].$Obj(TLS_Context).pDeferredExtra, NULL
-  OCall pTLSCtx::TLS_Context.Decrypt, \
-        [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
-        [xbx].$Obj(TLS_Context).dReassemblyUsed, \
-        addr pPlaintext, addr dPlaintextSize
-
-  .if eax != OBJ_OK
-    ; Fatal decrypt error: the TLS stream is unusable => report and abort (a graceful
-    ; disconnect left the connection alive until a supervisor timeout)
-    OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_DECRYPT_ERROR
-    OCall xsi.QueueDestroy
-    OCall xsi.Close, TRUE
-    jmp @@Done
-  .endif
-
-  ; Hand plaintext to the protocol (split into IOJob sized pieces)
-  mov dDeliverResult, 0
-  .if dPlaintextSize != 0 && pPlaintext != NULL
-    OCall xsi.DeliverPlaintext, pPlaintext, dPlaintextSize
-    mov dDeliverResult, eax
-  .endif
-
-  ; Execute deferred EXTRA shift now that the plaintext was consumed.
-  ; This must also happen if the record contained no plaintext!
-  mov xbx, pTLSCtx
-  .if [xbx].$Obj(TLS_Context).pDeferredExtra != NULL
-    invoke MemShift, [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
-                     [xbx].$Obj(TLS_Context).pDeferredExtra, \
-                     [xbx].$Obj(TLS_Context).dReassemblyUsed
-    mov xbx, pTLSCtx
-    mov [xbx].$Obj(TLS_Context).pDeferredExtra, NULL
-  .endif
-
-  .if dDeliverResult != 0
-    jmp @@Done                                          ; Protocol closed the connection
-  .endif
-
-  ; Check state transitions signalled by Decrypt
-  OCall pTLSCtx::TLS_Context.GetState
-  .if eax == TLS_STATE_DATA
-    mov xbx, pTLSCtx
-    mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-    .if eax != 0 && eax != dBefore
-      jmp @@DecryptLoop                                 ; More records in the buffer
-    .endif
-    jmp @@Cycle                                         ; Incomplete record - need more data
-
-  .elseif eax == TLS_STATE_SHUTDOWN
-    mov dShutdownDir, SD_RECEIVE
-    .ifBitSet [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
-      ; We initiated the shutdown (half-close)
-      mov xbx, pTLSCtx
-      .if [xbx].$Obj(TLS_Context).bCloseNotifyReceived == FALSE
-        ; Application data before the peer's close_notify: go on like in TLS_STATE_DATA
-        mov eax, [xbx].$Obj(TLS_Context).dReassemblyUsed
-        .if eax != 0 && eax != dBefore
-          jmp @@DecryptLoop                             ; More records in the buffer
-        .endif
-        jmp @@Cycle                                     ; Need more data
-      .endif
-      ; The peer answered with its close_notify: complete the TCP-level disconnect
-      BitClr [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
-      mov [xbx].$Obj(TLS_Context).dReassemblyUsed, 0   ; Data after it is ignored
-      mov dShutdownDir, SD_SEND                         ; We initiated it
-    .else
-      ; Peer sent close_notify - respond unless peer already sent FIN (half-close)
-      .ifBitClr [xsi].dFlags, NCC_SHUTDOWN_SND_REMOTE
-        ; Peer socket still open - send our own close_notify (RFC 8446)
-        OCall pTLSCtx::TLS_Context.Shutdown, xsi
-      .endif
-    .endif
-    invoke shutdown, [xsi].hSocket, SD_SEND
-    BitSet [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
-    .ifBitClr [xsi].dFlags, NCC_DISCONNECT_POSTED
-      BitSet [xsi].dFlags, NCC_DISCONNECT_POSTED
-      mov [xsi].dDisconnectError, NO_ERROR
-      m2m [xsi].dDisconnectDirection, dShutdownDir, eax
-      mov xcx, [xsi].pOwner
-      mov xax, [xcx].$Obj(NetComConnectionPool).pOwner
-      invoke PostQueuedCompletionStatus, [xax].$Obj(NetComEngine).hIOCP, \
-             0, COMPLETION_KEY_DISCONNECTED, xsi
-    .endif
-    jmp @@Done
-
-  .elseif eax == TLS_STATE_HANDSHAKE
-    ; Renegotiation (TLS 1.2) or post-handshake message (TLS 1.3, e.g. NewSessionTicket).
-    ; Decrypt moved any EXTRA data to the buffer start. ISC/ASC must be called once even
-    ; with 0 bytes input (TLS 1.2 renegotiation: generates our ClientHello).
-    mov xbx, pTLSCtx
-    m2m dBefore, [xbx].$Obj(TLS_Context).dReassemblyUsed, eax
-    OCall pTLSCtx::TLS_Context.ProcessHandshakeData, \
-          [xbx].$Obj(TLS_Context).pReassemblyBuffer, \
-          [xbx].$Obj(TLS_Context).dReassemblyUsed, xsi
-    jmp @@AfterHandshakeStep
-  .endif
-
-@@Done:
   invoke LeaveCriticalSection, [xsi].pCritSect
+  mov eax, dCopied
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     NetComConnection.ShutdownSend
+; Purpose:    TCP side of the end of a TLS connection: shuts the send direction down (FIN, unless
+;             the socket is closed already) and posts OnDisconnected once with the given result
+;             and direction. A pending TLS shutdown (NCC_TLS_SHUTDOWN_PENDING) is complete.
+;             Used by the TLS context after the close_notify exchange and by OnReceived for a FIN
+;             of the peer on a TLS connection.
+; Arguments:  Arg1: Result for OnDisconnected (NO_ERROR, TLS_TRUNCATED, ...).
+;             Arg2: Direction for OnDisconnected (SD_RECEIVE: the peer ended it, SD_SEND: we did).
+; Return:     eax = TRUE if this call posted OnDisconnected, FALSE if it was posted before.
+; Note:       Can be called from any thread while the connection exists (recursive CritSect).
+
+Method NetComConnection.ShutdownSend, uses xbx xsi, dResult:DWORD, dDirection:DWORD
+  SetObject xsi
+  xor ebx, ebx                                          ; ebx = FALSE: not posted by this call
+  invoke EnterCriticalSection, [xsi].pCritSect
+  BitClr [xsi].dFlags, NCC_TLS_SHUTDOWN_PENDING
+  .ifBitClr [xsi].dFlags, NCC_CLOSED
+    invoke shutdown, [xsi].hSocket, SD_SEND             ; Error ignored (e.g. peer reset)
+  .endif
+  BitSet [xsi].dFlags, NCC_SHUTDOWN_SND_LOCAL
+  .ifBitClr [xsi].dFlags, NCC_DISCONNECT_POSTED
+    BitSet [xsi].dFlags, NCC_DISCONNECT_POSTED
+    m2m [xsi].dDisconnectError, dResult, eax
+    m2m [xsi].dDisconnectDirection, dDirection, eax
+    mov xcx, [xsi].pOwner                               ; xcx -> NetComConnectionPool
+    mov xax, [xcx].$Obj(NetComConnectionPool).pOwner    ; xax -> NetComEngine
+    invoke PostQueuedCompletionStatus, [xax].$Obj(NetComEngine).hIOCP, \
+           0, COMPLETION_KEY_DISCONNECTED, xsi
+    mov ebx, TRUE
+  .endif
+  invoke LeaveCriticalSection, [xsi].pCritSect
+  mov eax, ebx
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -1792,7 +1586,8 @@ MethodEnd
 ; Arguments:  Arg1: -> Plaintext.
 ;             Arg2: Plaintext size in BYTEs.
 ; Return:     eax = Zero to continue, otherwise the connection is being closed.
-; Note:       Called from OnReceivedTLS with the connection CritSect held.
+; Note:       Called by the TLS context (TLS_Context.ProcessReceived) with the connection CritSect
+;             held.
 
 Method NetComConnection.DeliverPlaintext, uses xbx xdi xsi, pPlain:POINTER, dSize:DWORD
   local dBufferSize:DWORD, dChunk:DWORD, dConsumed:DWORD, pItem:PIOJOB
@@ -1871,109 +1666,6 @@ Method NetComConnection.DeliverPlaintext, uses xbx xdi xsi, pPlain:POINTER, dSiz
     .endif
   .endw
   xor eax, eax
-MethodEnd
-
-; --------------------------------------------------------------------------------------------------
-; Method:     NetComConnection.QueueSendTLS
-; Purpose:    Encrypt plaintext data and send via IOJobs. Fragments into TLS record blocks
-;             of at most cbMaximumMessage bytes. Each encrypted block is sent atomically.
-; Arguments:  Arg1: -> Plaintext data buffer.
-;             Arg2: Data size in BYTEs.
-; Return:     eax = Number of plaintext BYTEs successfully queued for sending.
-; Note:       Called only when TLS state is TLS_STATE_DATA, with the connection CritSect held.
-
-Method NetComConnection.QueueSendTLS, uses xbx xdi xsi, pData:POINTER, dSize:DWORD
-  local dBufferSize:DWORD, pItem:PIOJOB
-  local pEncrypted:POINTER, dEncryptedSize:DWORD
-  local dBlockSize:DWORD, dPlainBlockSize:DWORD
-  local pEncData:POINTER, dEncDataRemaining:DWORD
-
-  SetObject xsi
-  mov edi, dSize
-
-  ; Backpressure check is done by the caller (QueueSend) BEFORE calling this method, so that
-  ; FlushPendingTLS can always deliver data that was already accepted.
-
-  ; Get cbMaximumMessage for block fragmentation
-  mov xbx, [xsi].pTLSContext
-  mov eax, [xbx].$Obj(TLS_Context).dMaxMessageSize
-  .if eax == 0                                          ; Stream sizes not known => no TLS session
-    xor eax, eax
-    ExitMethod
-  .endif
-  mov dBlockSize, eax
-
-  ; Get IOJob buffer size
-  mov xcx, [xsi].pOwner                                 ; xcx -> NetComConnectionPool
-  mov xdx, [xcx].$Obj(NetComConnectionPool).pIOJobPool  ; xdx -> NetComIOJobPool
-  m2m dBufferSize, [xdx].$Obj(NetComIOJobPool).dBufferSize, eax
-
-  ; Fragment plaintext into blocks <= cbMaximumMessage, encrypt each, send encrypted
-  .while edi != 0
-    ; Determine this block's plaintext size (min of remaining and cbMaximumMessage)
-    mov eax, edi
-    .if eax > dBlockSize
-      mov eax, dBlockSize
-    .endif
-    mov dPlainBlockSize, eax
-
-    ; Encrypt this block via TLS_Context.Encrypt
-    OCall [xsi].pTLSContext::TLS_Context.Encrypt, pData, dPlainBlockSize, \
-          addr pEncrypted, addr dEncryptedSize
-    .if eax != OBJ_OK
-      OCall [xsi].pProtocol::NetComProtocol.OnError, xsi, NULL, TLS_ENCRYPT_ERROR
-      .break
-    .endif
-
-    ; Send the encrypted block via IOJob fragmentation
-    m2m pEncData, pEncrypted, xax
-    m2m dEncDataRemaining, dEncryptedSize, eax
-
-    .while dEncDataRemaining != 0
-      mov xcx, [xsi].pOwner                             ; xcx -> NetComConnectionPool
-      OCall [xcx].$Obj(NetComConnectionPool).pIOJobPool::NetComIOJobPool.NewItem, IOJOB_SEND
-      .if xax != NULL
-        mov pItem, xax
-        mov edx, dEncDataRemaining
-        .if dBufferSize < edx
-          ; Send a full IOJob buffer and cycle again
-          m2m [xax].IOJOB.WSABuf.len, dBufferSize, edx
-          invoke MemClone, [xax].IOJOB.WSABuf.buf, pEncData, dBufferSize
-          OCall xsi.DoSndIOJob, pItem
-          .if eax != NO_ERROR
-            sub edi, dPlainBlockSize
-            jmp @@Done
-          .endif
-          mov edx, dBufferSize
-          sub dEncDataRemaining, edx
-          add pEncData, xdx
-        .else
-          ; Send the remaining encrypted data
-          m2m [xax].IOJOB.WSABuf.len, dEncDataRemaining, edx
-          invoke MemClone, [xax].IOJOB.WSABuf.buf, pEncData, dEncDataRemaining
-          OCall xsi.DoSndIOJob, pItem
-          .if eax != NO_ERROR
-            sub edi, dPlainBlockSize
-            jmp @@Done
-          .endif
-          mov dEncDataRemaining, 0
-        .endif
-      .else
-        OCall xsi.ErrorReport, NULL, NCCN_OUT_OF_MEMORY
-        sub edi, dPlainBlockSize
-        jmp @@Done
-      .endif
-    .endw
-
-    ; Encrypted block sent successfully - advance plaintext pointer
-    mov eax, dPlainBlockSize
-    sub edi, eax
-    add pData, xax
-  .endw
-
-@@Done:
-  mov eax, dSize
-  sub eax, edi
 MethodEnd
 
 endif

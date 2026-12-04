@@ -1,6 +1,6 @@
 = TLS Renegotiation Handling (SEC_I_RENEGOTIATE) — Designvorschlag
 :author: ObjAsm
-:revdate: 2026-12-02
+:revdate: 2026-12-04
 :toc:
 
 == Status
@@ -27,6 +27,11 @@ Verbindung mit `TLS_RENEGOTIATION_DATA_LOST` (O42, `../TLS-Architecture.adoc`). 
 zu ignorieren ist mit SChannel nicht möglich: Nach `SEC_I_RENEGOTIATE` liefert `DecryptMessage`
 nur noch `SEC_E_CONTEXT_EXPIRED`, solange ISC den Handshake nicht führt. Eine Ablehnung
 (`bAllowRenegotiation`) kann die Verbindung deshalb nur beenden.
+
+NOTE: Stand 2026-12-04: Die Empfangs-Zustandsmaschine liegt nicht mehr in
+`NetComConnection.OnReceivedTLS`, sondern in `TLS_SChannelContext.ProcessReceived` (O41); die
+Behandlung der Renegotiation ist unverändert. Eine Ablehnung würde deshalb dort und in
+`TLS_Connection_Config` umgesetzt, NetCom bleibt unberührt.
 
 == Hintergrund
 

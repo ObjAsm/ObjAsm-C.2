@@ -28,8 +28,6 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 |===
 | ID | Topic | Status | Details
 
-| O40 | Sending: record fragmentation and Encrypt into the TLS context | Planned | <<o40>>
-| O41 | Receiving: TLS state machine out of `OnReceivedTLS` into the TLS context | Planned | <<o41>>
 | O37 | Handle model: connections only by their ID | Open | <<o37>>
 | –   | Thread-safe UI notifications | Idea | <<ui>>
 | O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
@@ -42,51 +40,6 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 | –   | Rejecting renegotiation | Idea | <<features>>
 | –   | OpenSSL as a second TLS engine | Idea | <<features>>
 |===
-
-== Library structure (NetCom and TLS)
-
-Goal: NetCom only knows the abstract interface `TLS_Context`; everything TLS specific lives in the
-TLS layer. Since O38/O39 NetCom contains no code of the TLS classes any more, but
-`NetComConnection` still contains the TLS data paths (about 2 KB of code in 64 bit).
-
-[[o40]]
-=== O40 – Sending: `QueueSendTLS` into the TLS context (Planned)
-
-`NetComConnection.QueueSendTLS` splits plaintext into records of at most `dMaxMessageSize` bytes,
-calls `TLS_Context.Encrypt` and sends every record with its own IOJob loop, a copy of
-`QueueSendRaw`.
-
-Intended: a method in the TLS context (e.g. `SendData(pConn, pData, dSize)`) that fragments,
-encrypts and sends every record through `NetComConnection.QueueSendRaw`; the duplicate IOJob loop
-goes away. To clarify: the return value for a partly sent record (conversion to plaintext bytes),
-the `NCC_CLOSED` check in `QueueSendRaw`, the error path (`OnError` with `TLS_ENCRYPT_ERROR`);
-`FlushPendingTLS` and `QueueSend` call the new method. Best done together with O41.
-
-[[o41]]
-=== O41 – Receiving: TLS state machine into the TLS context (Planned)
-
-`NetComConnection.OnReceivedTLS` mixes NetCom internals (moving IOJobs from the `RcvIOJobChain`
-into the reassembly buffer, IOJob pool, TCP shutdown and DISCONNECTED completion) with the TLS
-state machine (handshake and decrypt loop, deferred EXTRA shift, renegotiation and TLS 1.3
-post-handshake messages). In doing so NetCom accesses the reassembly fields of the context
-directly and dictates their layout to every TLS implementation.
-
-Intended:
-
-* Moving the IOJobs and the TCP side of the shutdown stay in NetCom (a new NetComConnection method
-  called by the TLS layer).
-* The handshake and decrypt loops move into the TLS context (e.g. `ProcessReceived(pConn)`,
-  calling back `DeliverPlaintext` and `FlushPendingTLS`); afterwards the reassembly fields become
-  internal.
-* The code can only go to `TLS_SChannelContext` or an intermediate class: `TLS_Context` is loaded
-  before NetCom and must not know `NetComConnection`.
-* `DeliverPlaintext` and `FlushPendingTLS` stay in NetCom (delivery to the protocol, IOJob
-  handling).
-
-This is the most error-prone part of the layer (ordering, buffer ownership, state transitions):
-a separate PR with a complete test run (truncation, half-close, mutual auth, client against
-server, garbage record, throughput, SRPS). O40/O41 are the groundwork for further TLS engines (see
-the OpenSSL proposal).
 
 == NetCom application interface
 
@@ -181,7 +134,8 @@ number (`CERT_FIND_SUBJECT_CERT`) would be possible, but the thumbprint already 
 
 | OpenSSL as a second TLS engine
 | Idea
-| `Proposals/OpenSSLEngine-Proposal.adoc`. A large sub-project; do O40/O41 first.
+| `Proposals/OpenSSLEngine-Proposal.adoc`. A large sub-project; the groundwork (data path in the
+  TLS context, O40/O41) is done.
 |===
 
 [[done]]
@@ -215,6 +169,9 @@ For classifying the proposals:
   with the matching EKU and a private key with the latest `NotAfter`; `GetServerCert` receives a
   checked lowercase copy of the SNI name (O20, part 1): `API.adoc`, section "Server Certificate
   Provider".
+* Record handling in the TLS context (`TLS_Context.SendData` / `ProcessReceived`), NetCom without
+  access to the reassembly buffer (O40, O41): `TLS-Architecture.adoc`, section "Layer Boundary
+  NetCom / TLS Context".
 
 == How to make changes
 

@@ -1,6 +1,6 @@
 = NetCom Architecture – IOCP-basiertes Netzwerk-Subsystem
 :author: ObjAsm
-:revdate: 2026-12-03
+:revdate: 2026-12-04
 :toc:
 
 == Überblick
@@ -179,17 +179,18 @@ OnReceived(pIOJob)                                  [Worker, Connection gesperrt
   │
   ├─ 0 Bytes = FIN: NCC_SHUTDOWN_SND_REMOTE, IOJob freigeben
   │    ├─ NCC_TLS_SHUTDOWN_PENDING (unser close_notify ist raus, das des Peers fehlt)
-  │    │     → eigener FIN, DISCONNECTED(SD_SEND, TLS_TRUNCATED)
+  │    │     → ShutdownSend: eigener FIN, DISCONNECTED(SD_SEND, TLS_TRUNCATED)
   │    ├─ TLS und NCC_SHUTDOWN_SND_LOCAL → Abbau schon komplett, nichts tun
   │    ├─ TLS sonst = FIN ohne close_notify (Truncation)
-  │    │     → shutdown(SD_SEND), DISCONNECTED(SD_RECEIVE, TLS_TRUNCATED)
+  │    │     → ShutdownSend: shutdown(SD_SEND), DISCONNECTED(SD_RECEIVE, TLS_TRUNCATED)
   │    │     → im ersten Handshake zusätzlich OnHandshakeFailed + OnError(TLS_TRUNCATED),
   │    │       QueueDestroy + Close
   │    └─ ohne TLS → Disconnect(SD_RECEIVE)
   │
   ├─ TLS:
   │    ├─ QueueReceive (nächster WSARecv; nicht bei Pause / geschlossen / Destroy)
-  │    ├─ OnReceivedTLS: completed IOJobs → Reassembly-Buffer → Handshake | Decrypt
+  │    ├─ TLS_Context.ProcessReceived (CritSect gehalten):
+  │    │     ReadReceived: completed IOJobs → Reassembly-Buffer → Handshake | Decrypt
   │    │     → DeliverPlaintext → PlaintextChain → IsDataComplete? → ProcessData
   │    │     (Decrypt auch nach unserem close_notify, bis das close_notify des Peers kommt)
   │    └─ CheckRcvLimit
@@ -213,8 +214,8 @@ der Chain, während seine Completion noch in der Queue steht.
 ----
 QueueSend(pData, dSize)                   [Worker-Callback oder Anwendungs-Thread mit Acquire]
   │ EnterCriticalSection(pCritSect)
-  ├─ TLS_STATE_DATA           → FlushPendingTLS, QueueSendTLS (nicht bei NCC_SND_PAUSED)
-  │                              → Encrypt je Record
+  ├─ TLS_STATE_DATA           → FlushPendingTLS, TLS_Context.SendData (nicht bei
+  │                              NCC_SND_PAUSED) → Encrypt + QueueSendRaw je Record
   ├─ TLS_STATE_NONE/HANDSHAKE → Kopie in die PendingSendChain (Flush nach dem Handshake)
   ├─ TLS_STATE_SHUTDOWN/ERROR → nichts senden, Rückgabe 0
   └─ ohne TLS                 → QueueSendRaw (nicht bei NCC_SND_PAUSED)
@@ -482,7 +483,7 @@ Disconnect(SD_SEND oder SD_BOTH)
     TLS_Context.Shutdown → close_notify via SendToken → QueueSendRaw
     Erfolg → NCC_TLS_SHUTDOWN_PENDING setzen, LastTime = jetzt
              ExitMethod (kein TCP-Shutdown noch! Daten des Peers werden weiter zugestellt,
-             sein close_notify schließt den Abbau in OnReceivedTLS ab)
+             sein close_notify schließt den Abbau in TLS_Context.ProcessReceived ab)
     Fehler → Ergebnis TLS_SHUTDOWN_FAILED (TLS-State ERROR), weiter wie ohne TLS
   shutdown(hSocket, direction)
   NCC_SHUTDOWN_xxx_LOCAL setzen
@@ -542,7 +543,7 @@ so viele Bytes, und die Send-Water-Marks zählen IOJobs, nicht Bytes.
 
 | TLS
 | 16 KB + 1 KB (`TT_IOJOB_BUFFER_SIZE`): ein vollständiger TLS-Record inkl. Header und
-  Trailer passt in einen IOJob, `QueueSendTLS` sendet dann einen IOJob pro Record
+  Trailer passt in einen IOJob, `TLS_Context.SendData` reiht dann einen IOJob pro Record ein
 |===
 
 Gemessen (4 × 50 MB TLS-Echo durch SRPS): 16-KB-IOJobs senken die CPU-Zeit von SRPS von etwa
@@ -814,16 +815,19 @@ statt Zeiger + ID) ist als Verbesserung vorgemerkt.
 Die TLS-Integration ist in einer separaten Dokumentation beschrieben:
 `Help/NetCom/DE/TLS-Architecture.adoc`
 
-Relevante Berührungspunkte:
+Relevante Berührungspunkte (die vollständige Liste der Methoden, die jede Seite aufruft, steht in
+`TLS-Architecture.adoc`, Abschnitt „Schichtgrenze NetCom / TLS-Kontext“):
 
 * `NetComConnection.pTLSContext` → Pointer auf `TLS_Context` (oder NULL für Non-TLS)
-* `OnReceivedTLS` → TLS-spezifischer Receive-Pfad (Drain + Handshake/Decrypt)
+* `OnReceived` → `TLS_Context.ProcessReceived`: Der TLS-Kontext verarbeitet die empfangenen
+  Daten (Handshake, Entschlüsselung, close_notify); er liest sie mit `ReadReceived`
 * `DeliverPlaintext` → Klartext in IOJobs der `PlaintextChain`, Aufruf von `IsDataComplete?` /
   `ProcessData`
 * `QueueSend` → bei TLS je nach Zustand verschlüsseln oder in der `PendingSendChain` zurückhalten
-* `QueueSendTLS` → Encrypt pro Record + Senden der verschlüsselten Daten
+* `TLS_Context.SendData` → Fragmentierung, Encrypt pro Record, `QueueSendRaw`
 * `FlushPendingTLS` → zurückgehaltene Daten nach dem Handshake verschlüsselt senden
-* `QueueSendRaw` → unverschlüsseltes Senden (Non-TLS und SSPI-Tokens)
+* `QueueSendRaw` → unverschlüsseltes Senden (Non-TLS, verschlüsselte Records und SSPI-Tokens)
+* `ShutdownSend` → TCP-FIN und `OnDisconnected` am Ende des TLS-Shutdowns
 * `TLS_Context.ApplyConfig` → überträgt die Konfiguration aus `TLS_Connection_Config` (aus `Admit` / `OnConnected`)
 * `NCC_TLS_SHUTDOWN_PENDING` → TLS-Shutdown-Lifecycle (siehe TLS-Architecture.adoc)
 * FIN ohne close_notify → `OnDisconnected` mit `TLS_TRUNCATED`
