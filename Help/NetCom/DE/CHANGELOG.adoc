@@ -26,6 +26,10 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   (empfangene Daten in Empfangsreihenfolge für den TLS-Kontext) und
   `NetComConnection.ShutdownSend` (TCP-Seite des TLS-Abbaus). `TLS_Context.inc` C.2.8,
   `TLS_SChannelContext.inc` C.2.13, `NetComConnection.inc` C.1.9, `NetCom.inc` C.1.3 (O40, O41).
+* `TLS_CertProvider.SetCertCacheTime` (Cache-Zeit der Zertifikatsauswahl in Sekunden, 0 = kein
+  Cache), `TLS_CertProvider.ClearCertCache`, die Konstante `TLS_CERT_CACHE_TIME_DEFAULT` (600) und
+  `TLS_CertProvider.SearchStore` (die Store-Suche ohne Cache, bisher der Rumpf von `FindCert`).
+  `TLS_CertProvider.inc` C.2.2 (O20).
 
 === Geändert
 
@@ -83,6 +87,13 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   Renegotiation, Garbage-Record, Durchsatz, SRPS). Der NetCom-Code wird um etwa 1,3 KB kleiner
   (64 Bit). Vorarbeit für weitere TLS-Engines (OpenSSL-Proposal). `TLS_Context.inc` C.2.8,
   `TLS_SChannelContext.inc` C.2.13, `NetComConnection.inc` C.1.9, `NetCom.inc` C.1.3.
+* `TLS_CertProvider.FindCert` cacht das ausgewählte Zertifikat: standardmäßig 10 Minuten
+  (`SetCertCacheTime`), nie über sein `NotAfter` hinaus. In dieser Zeit öffnet es den Store nicht,
+  parallele Aufrufer warten auf eine Suche. Ein erneuertes Zertifikat im Store wird spätestens
+  nach der Cache-Zeit verwendet; „kein Zertifikat“ wird nicht gecacht; die Setter leeren den
+  Cache. Beide Standard-Provider verwenden `FindCert`, ein Server durchsucht also nicht mehr bei
+  jedem ClientHello den Store und öffnet private Schlüssel. `TLS_CertProvider.inc` C.2.2 (O20,
+  Teil 2: Cache der Zertifikatsauswahl; der Credential-Cache folgt).
 
 === Behoben
 

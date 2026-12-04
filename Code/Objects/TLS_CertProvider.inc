@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_CertProvider.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.1
+; Version:    C.2.2
 ; Purpose:    ObjAsm abstract base class shared by TLS_ClientCertProvider and
 ;             TLS_ServerCertProvider. Holds the common certificate search state
 ;             (search type, search value, store name) and the shared Windows certificate
@@ -13,6 +13,12 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/wincrypt/nf-wincrypt-cryptacquirecertificateprivatekey
 ; Notes:      Requires TLS_Context.inc (for TLS_SEARCH_BY_xxx constants).
 ;             Requires wincrypt.inc (for CERT_FIND_xxx, CERT_STORE_PROV_SYSTEM, etc.).
+;             Version C.2.2, December 2026
+;               - FindCert caches the selected certificate (O20 part 2): it returns the same
+;                 certificate for dCertCacheTime seconds (SetCertCacheTime, default 600, 0 = no
+;                 cache), never beyond its NotAfter, without opening the store. Parallel callers
+;                 wait for one search. The setters clear the cache. The store search itself moved
+;                 to SearchStore.
 ;             Version C.2.1
 ;               - FindCert checks every match instead of returning the first one. It accepts
 ;                 only certificates that are valid now, have the required enhanced key usage
@@ -65,6 +71,12 @@ ifndef CRYPT_E_NOT_FOUND
   CRYPT_E_NOT_FOUND                 equ 80092004h
 endif
 
+; --------------------------------------------------------------------------------------------------
+; Constants
+; --------------------------------------------------------------------------------------------------
+
+TLS_CERT_CACHE_TIME_DEFAULT         equ 600             ; Seconds FindCert keeps a selection
+
 
 ; --------------------------------------------------------------------------------------------------
 ; Object:     TLS_CertProvider
@@ -76,9 +88,14 @@ endif
 ;             - SetSearchCriteria / SetStoreName configure the lookup before GetXxxCert.
 ;               The setters are not synchronized: configure the provider before it is used by
 ;               connections (GetXxxCert runs in worker threads and only reads the settings).
-;             - FindCert opens the store, searches, selects the best usable certificate and
-;               closes the store. The caller frees the returned CERT_CONTEXT via
-;               CertFreeCertificateContext.
+;             - FindCert returns the best usable certificate (SearchStore opens the store,
+;               searches, selects and closes the store). The caller frees the returned
+;               CERT_CONTEXT via CertFreeCertificateContext.
+;             - FindCert caches the selection for dCertCacheTime seconds (SetCertCacheTime,
+;               default TLS_CERT_CACHE_TIME_DEFAULT = 600, 0 = no cache), but never beyond the
+;               NotAfter of the certificate. A renewed certificate in the store is found after
+;               the cache time at the latest. "No certificate" is not cached. The setters clear
+;               the cache.
 ;             - Search types: the thumbprint (SHA-1 hash) selects exactly one certificate and is
 ;               the recommended choice. The subject search is a case-insensitive substring match
 ;               on the subject name (e.g. "example.com" also finds "www.example.com"). The serial
@@ -94,7 +111,10 @@ Object TLS_CertProvider, TLS_CertProviderID, Primer
   VirtualMethod     SetSearchCriteria,  DWORD, POINTER  ; dSearchType, pSearchValue
   VirtualMethod     SetStoreName,       POINTER         ; pStoreName (String)
   VirtualMethod     SetStoreScope,      DWORD           ; dStoreScope (CERT_SYSTEM_STORE_xxx)
-  StaticMethod      FindCert                            ; -> xax: CERT_CONTEXT or NULL
+  VirtualMethod     SetCertCacheTime,   DWORD           ; dSeconds, 0 = no cache
+  StaticMethod      FindCert                            ; -> xax: CERT_CONTEXT or NULL (cached)
+  StaticMethod      SearchStore                         ; -> xax: CERT_CONTEXT or NULL (no cache)
+  StaticMethod      ClearCertCache
   VirtualMethod     IsCertUsable,       POINTER         ; pCertContext -> eax: TRUE / FALSE
   StaticMethod      HasPrivateKey,      POINTER         ; pCertContext -> eax: TRUE / FALSE
 
@@ -103,6 +123,10 @@ Object TLS_CertProvider, TLS_CertProviderID, Primer
   DefineVariable    pStoreName,         POINTER,        NULL    ; Default set in Init to "MY"
   DefineVariable    dStoreScope,        DWORD,          0       ; Default set in Init (CurrentUser)
   DefineVariable    pRequiredUsage,     POINTER,        NULL    ; -> ANSI EKU OID, NULL = any
+  DefineVariable    dCertCacheTime,     DWORD,          TLS_CERT_CACHE_TIME_DEFAULT ; Seconds
+  DefineVariable    pCachedCert,        POINTER,        NULL    ; Own reference to the selection
+  DefineVariable    CachedUntil,        FILETIME,       {}      ; min(selection + cache time, NotAfter)
+  DefineVariable    CacheLock,          SRWLOCK,        {}      ; Guards pCachedCert, CachedUntil
 ObjectEnd
 
 
@@ -131,16 +155,21 @@ Method TLS_CertProvider.Init, uses xsi, pOwner:POINTER
   lea xax, TLS_CP_DefaultStoreName
   mov [xsi].pStoreName, xax
   mov [xsi].dStoreScope, CERT_SYSTEM_STORE_CURRENT_USER   ;Neutral default; concrete providers override
+  invoke InitializeSRWLock, addr [xsi].CacheLock
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_CertProvider.Done
-; Purpose:    Cleanup the certificate provider.
+; Purpose:    Cleanup the certificate provider: releases the cached certificate.
 ; Arguments:  None.
 ; Return:     Nothing.
 
 Method TLS_CertProvider.Done, uses xsi
   SetObject xsi
+  .if [xsi].pCachedCert != NULL
+    invoke CertFreeCertificateContext, [xsi].pCachedCert
+    mov [xsi].pCachedCert, NULL
+  .endif
   ACall xsi.Done
 MethodEnd
 
@@ -152,11 +181,13 @@ MethodEnd
 ;             Arg2: -> Search value (string for subject, CRYPT_HASH_BLOB for thumbprint,
 ;                   CRYPT_INTEGER_BLOB for serial).
 ; Return:     Nothing.
+; Note:       Clears the certificate cache.
 
 Method TLS_CertProvider.SetSearchCriteria, uses xsi, dSearchType:DWORD, pSearchValue:POINTER
   SetObject xsi
   m2m [xsi].dSearchType, dSearchType, eax
   m2m [xsi].pSearchValue, pSearchValue, xax
+  OCall xsi.ClearCertCache
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -165,10 +196,12 @@ MethodEnd
 ; Arguments:  Arg1: -> Store name string (e.g. "MY", "ROOT").
 ; Return:     Nothing.
 ; Note:       The caller must ensure the pointer remains valid for the lifetime of this object.
+;             Clears the certificate cache.
 
 Method TLS_CertProvider.SetStoreName, uses xsi, pStoreName:POINTER
   SetObject xsi
   m2m [xsi].pStoreName, pStoreName, xax
+  OCall xsi.ClearCertCache
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -177,25 +210,133 @@ MethodEnd
 ; Arguments:  Arg1: dStoreScope - Store location flags (CERT_SYSTEM_STORE_CURRENT_USER or
 ;                   CERT_SYSTEM_STORE_LOCAL_MACHINE, etc.).
 ; Return:     Nothing.
+; Note:       Clears the certificate cache.
 
 Method TLS_CertProvider.SetStoreScope, uses xsi, dStoreScope:DWORD
   SetObject xsi
   m2m [xsi].dStoreScope, dStoreScope, eax
+  OCall xsi.ClearCertCache
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_CertProvider.SetCertCacheTime
+; Purpose:    Set how long FindCert keeps the selected certificate. A cached certificate is never
+;             returned beyond its NotAfter.
+; Arguments:  Arg1: Cache time in seconds, 0 = no cache (every FindCert searches the store).
+; Return:     Nothing.
+; Note:       Clears the certificate cache.
+
+Method TLS_CertProvider.SetCertCacheTime, uses xsi, dSeconds:DWORD
+  SetObject xsi
+  m2m [xsi].dCertCacheTime, dSeconds, eax
+  OCall xsi.ClearCertCache
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_CertProvider.ClearCertCache
+; Purpose:    Discard the cached certificate; the next FindCert searches the store again.
+; Arguments:  None.
+; Return:     Nothing.
+
+Method TLS_CertProvider.ClearCertCache, uses xsi
+  SetObject xsi
+  invoke AcquireSRWLockExclusive, addr [xsi].CacheLock
+  .if [xsi].pCachedCert != NULL
+    invoke CertFreeCertificateContext, [xsi].pCachedCert
+    mov [xsi].pCachedCert, NULL
+  .endif
+  invoke ReleaseSRWLockExclusive, addr [xsi].CacheLock
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_CertProvider.FindCert
+; Purpose:    Return the best usable certificate (see SearchStore). With a cache time
+;             (dCertCacheTime) the selection is kept and returned again without opening the store
+;             until min(time of the selection + cache time, NotAfter of the certificate). Parallel
+;             callers wait for one search. Without a cache time every call searches the store.
+; Arguments:  None.
+; Return:     xax = -> CERT_CONTEXT of the selected certificate, NULL if none is usable.
+; Note:       The caller is responsible for calling CertFreeCertificateContext on the returned
+;             CERT_CONTEXT (a cached certificate is returned as a duplicate). "No certificate" is
+;             not cached. The search runs under the cache lock, so a redefined IsCertUsable must
+;             not call FindCert (SRW locks are not recursive).
+
+Method TLS_CertProvider.FindCert, uses xbx xsi
+  local Now:FILETIME
+
+  SetObject xsi
+  xor ebx, ebx                                        ;xbx = result (NULL = none)
+
+  .if [xsi].dCertCacheTime == 0
+    OCall xsi.SearchStore
+    mov xbx, xax
+  .else
+    invoke AcquireSRWLockExclusive, addr [xsi].CacheLock
+    invoke GetSystemTimeAsFileTime, addr Now
+
+    ; Cached selection still valid?
+    .if [xsi].pCachedCert != NULL
+      invoke CompareFileTime, addr Now, addr [xsi].CachedUntil
+      .if SDWORD ptr eax < 0
+        invoke CertDuplicateCertificateContext, [xsi].pCachedCert
+        mov xbx, xax
+      .else
+        invoke CertFreeCertificateContext, [xsi].pCachedCert
+        mov [xsi].pCachedCert, NULL
+      .endif
+    .endif
+
+    ; Otherwise search the store and keep the new selection
+    .if xbx == NULL
+      OCall xsi.SearchStore
+      .if xax != NULL
+        mov xbx, xax
+        invoke CertDuplicateCertificateContext, xbx
+        mov [xsi].pCachedCert, xax
+
+        ; CachedUntil = Now + dCertCacheTime (in 100 ns units)
+        mov eax, [xsi].dCertCacheTime
+        mov ecx, 10000000
+        mul ecx                                       ;edx:eax = cache time in 100 ns units
+        add eax, Now.dwLowDateTime
+        adc edx, Now.dwHighDateTime
+        mov [xsi].CachedUntil.dwLowDateTime, eax
+        mov [xsi].CachedUntil.dwHighDateTime, edx
+
+        ; ... but never beyond the NotAfter of the certificate
+        mov xax, [xbx].CERT_CONTEXT.pCertInfo
+        lea xcx, [xax].CERT_INFO.NotAfter
+        invoke CompareFileTime, xcx, addr [xsi].CachedUntil
+        .if SDWORD ptr eax < 0
+          mov xax, [xbx].CERT_CONTEXT.pCertInfo
+          mov ecx, [xax].CERT_INFO.NotAfter.dwLowDateTime
+          mov edx, [xax].CERT_INFO.NotAfter.dwHighDateTime
+          mov [xsi].CachedUntil.dwLowDateTime, ecx
+          mov [xsi].CachedUntil.dwHighDateTime, edx
+        .endif
+      .endif
+    .endif
+
+    invoke ReleaseSRWLockExclusive, addr [xsi].CacheLock
+  .endif
+
+  mov xax, xbx
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_CertProvider.SearchStore
 ; Purpose:    Search the configured Windows certificate store for the certificates matching the
 ;             instance search criteria (dSearchType / pSearchValue / pStoreName / dStoreScope)
 ;             and select the best usable one: IsCertUsable (validity period, EKU) and
 ;             HasPrivateKey must pass; of these, the certificate with the latest NotAfter wins.
+;             Called by FindCert (which caches the result); does not use the cache itself.
 ; Arguments:  None. The store location is taken from the dStoreScope instance variable
 ;             (configure via SetStoreScope; default set in Init).
 ; Return:     xax = -> CERT_CONTEXT of the selected certificate, NULL if none is usable.
 ; Note:       The caller is responsible for calling CertFreeCertificateContext on the returned
 ;             CERT_CONTEXT when it is no longer needed. The store is opened and closed here.
 
-Method TLS_CertProvider.FindCert, uses xbx xdi xsi
+Method TLS_CertProvider.SearchStore, uses xbx xdi xsi
   local hStore:HANDLE, dFindType:DWORD, pFindPara:POINTER, dOpenFlags:DWORD
   local pCertSerial:POINTER, pSearchSerial:POINTER, dSerialSize:DWORD
   local pCandidateTime:POINTER
@@ -205,7 +346,7 @@ Method TLS_CertProvider.FindCert, uses xbx xdi xsi
 
   ; Map TLS_SEARCH_BY_xxx to CERT_FIND_xxx
   .if [xsi].pSearchValue == NULL
-    DbgWarning "TLS_CertProvider.FindCert - No search value"
+    DbgWarning "TLS_CertProvider.SearchStore - No search value"
     jmp @@Exit
   .endif
   mov eax, [xsi].dSearchType
@@ -219,7 +360,7 @@ Method TLS_CertProvider.FindCert, uses xbx xdi xsi
     mov dFindType, CERT_FIND_ANY                      ;Serial numbers are compared below
     mov pFindPara, NULL
   .else
-    DbgWarning "TLS_CertProvider.FindCert - Unknown search type"
+    DbgWarning "TLS_CertProvider.SearchStore - Unknown search type"
     jmp @@Exit
   .endif
 
@@ -231,7 +372,7 @@ Method TLS_CertProvider.FindCert, uses xbx xdi xsi
   mov dOpenFlags, eax
   invoke CertOpenStore, CERT_STORE_PROV_SYSTEM, 0, 0, dOpenFlags, [xsi].pStoreName
   .if xax == NULL
-    DbgWarning "TLS_CertProvider.FindCert - Cannot open store"
+    DbgWarning "TLS_CertProvider.SearchStore - Cannot open store"
     jmp @@Exit
   .endif
   mov hStore, xax
@@ -284,7 +425,7 @@ Method TLS_CertProvider.FindCert, uses xbx xdi xsi
   .endw
 
   .if xbx == NULL
-    DbgWarning "TLS_CertProvider.FindCert - No usable certificate found"
+    DbgWarning "TLS_CertProvider.SearchStore - No usable certificate found"
   .endif
 
   ; The selected context keeps its own reference to the store

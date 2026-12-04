@@ -1072,11 +1072,21 @@ TLS_CertProvider                     (Suchkriterien + Store-Lookup FindCert)
 | `SetStoreScope, dStoreScope`
 | Store-Location (`CERT_SYSTEM_STORE_CURRENT_USER` / `_LOCAL_MACHINE`).
 
+| `SetCertCacheTime, dSeconds`
+| Cache-Zeit der Zertifikatsauswahl in Sekunden (Standard 600, 0 = kein Cache). Leert den Cache,
+  wie die anderen Setter.
+
 | `FindCert`
-| Öffnet den Store schreibgeschützt (`CERT_STORE_READONLY_FLAG or CERT_STORE_OPEN_EXISTING_FLAG`,
-  Scope aus `dStoreScope`; so auch ohne Admin-Rechte nutzbar) und prüft alle Treffer. Von den
-  Zertifikaten, die `IsCertUsable` und `HasPrivateKey` bestehen, gewinnt das mit dem spätesten
-  `NotAfter`; Rückgabe `CERT_CONTEXT` oder NULL. Parameterlos — nutzt die Instanzfelder.
+| Liefert die Auswahl von `SearchStore` und cacht sie bis `min(Auswahl + Cache-Zeit, NotAfter)`;
+  in dieser Zeit wird der Store nicht geöffnet, parallele Aufrufer warten auf eine Suche. „Kein
+  Zertifikat“ wird nicht gecacht. Rückgabe `CERT_CONTEXT` (gibt der Aufrufer frei) oder NULL.
+  Parameterlos — nutzt die Instanzfelder.
+
+| `SearchStore`
+| Die Store-Suche ohne Cache: öffnet den Store schreibgeschützt (`CERT_STORE_READONLY_FLAG or
+  CERT_STORE_OPEN_EXISTING_FLAG`, Scope aus `dStoreScope`; so auch ohne Admin-Rechte nutzbar) und
+  prüft alle Treffer. Von den Zertifikaten, die `IsCertUsable` und `HasPrivateKey` bestehen,
+  gewinnt das mit dem spätesten `NotAfter`.
 
 | `IsCertUsable, pCertContext`
 | Virtuell: jetzt gültig (`CertVerifyTimeValidity`) und, wenn `pRequiredUsage` gesetzt ist, diese

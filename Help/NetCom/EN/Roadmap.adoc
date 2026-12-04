@@ -90,14 +90,15 @@ network accesses during the handshake).
 [[o20]]
 === O20 – Credentials per connection (Planned, low)
 
-Every connection acquires its own credentials (`AcquireCredentialsHandle`), on the server side
-with a store lookup on every ClientHello; this costs CPU on every handshake (formerly part of
-O10). The certificate selection in the store and the SNI contract (part 1) are implemented, see
+Every connection acquires its own credentials (`AcquireCredentialsHandle`); this costs CPU on
+every handshake (formerly part of O10). The certificate selection in the store and the SNI
+contract (part 1) are implemented, see
 <<done,Already implemented>>.
 
 Planned (design agreed on 2026-12-04): a credential cache in `TLS_Connection_Config` (on by
 default, can be switched off) and a cache of the certificate selection in `TLS_CertProvider`
-(10 minutes by default, configurable, never beyond `NotAfter`).
+(10 minutes by default, configurable, never beyond `NotAfter`). The certificate selection cache
+is implemented (`TLS_CertProvider` C.2.2), the credential cache is open.
 Details: `Proposals/CredentialCache-Proposal.adoc`.
 
 The serial number is unique only per issuer; a search by issuer and serial number

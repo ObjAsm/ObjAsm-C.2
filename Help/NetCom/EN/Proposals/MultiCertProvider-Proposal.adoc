@@ -9,13 +9,18 @@ Not implemented yet. Recorded as a design proposal for a future version.
 The SNI infrastructure (SslGetServerIdentity + GetServerCert with pSNI/dSNILen) is already
 implemented and tested. Since O20 (part 1), `GetServerCert` receives a checked lowercase copy of
 the SNI name with a terminating zero (or NULL), and `FindCert` selects among all matches
-(validity, EKU, private key, latest `NotAfter`).
+(validity, EKU, private key, latest `NotAfter`). Since O20 part 2 (level 1, `TLS_CertProvider`
+C.2.2) `FindCert` caches its selection: one entry per provider object, cleared by every setter.
+The design below therefore uses one provider object per host name.
 
 NOTE: Since the CertProvider refactoring, `TLS_ServerCertProvider` inherits from the common base
 class `TLS_CertProvider`. A `TLS_MultiCertProvider` therefore inherits `SetSearchCriteria`,
-`SetStoreName`, `SetStoreScope` and the store lookup `FindCert`. For the actual certificate lookup
-per host name it can reuse `FindCert` (set the search criteria with `SetSearchCriteria` before the
-call) instead of calling `CertOpenStore`/`CertFindCertificateInStore` itself. This reduces the
+`SetStoreName`, `SetStoreScope` and the store lookup `FindCert`. For the lookup per host name it
+uses one `TLS_DefaultServerCertProvider` per CertMap entry, whose search criteria `AddCert` sets
+once, and calls its `FindCert`; its own search criteria select the default certificate. Every
+entry thus has its own selection cache. `SetSearchCriteria` + `FindCert` per handshake on one
+object would clear the cache every time, and the pair is not atomic when handshakes run in
+parallel. Nobody calls `CertOpenStore`/`CertFindCertificateInStore` directly. This reduces the
 implementation effort compared to the original draft.
 
 == Motivation
@@ -45,12 +50,11 @@ Object TLS_MultiCertProvider, TLS_MultiCertProviderID, TLS_ServerCertProvider
   RedefineMethod    GetServerCert,      POINTER, DWORD   ; pSNIHostname, dSNILen
 
   VirtualMethod     AddCert,            POINTER, POINTER ; pHostname (ANSI ZTC), pSearchValue
-  VirtualMethod     SetDefaultCert,     POINTER          ; pSearchValue (fallback)
+  VirtualMethod     SetDefaultCert,     POINTER          ; pSearchValue (fallback, own criteria)
   ; SetSearchCriteria, SetStoreName, SetStoreScope, FindCert and pStoreName: inherited from
   ; TLS_CertProvider (do not define them again)
 
-  Embed CertMap,    SortedDataCollection                 ; sorted map: host name → SearchValue
-  DefineVariable    pDefaultSearchValue, POINTER, NULL   ; fallback if nothing matches
+  Embed CertMap,    SortedDataCollection                 ; sorted map: host name → provider
 ObjectEnd
 ----
 
@@ -61,7 +65,8 @@ ObjectEnd
 CERT_MAP_ENTRY struct
   pHostname       POINTER   ?       ; heap-copied ANSI host name (owned, ZTC)
   dHostnameLen    DWORD     ?       ; length without ZTC
-  pSearchValue    POINTER   ?       ; pointer to the search string (e.g. subject name)
+  pProvider       POINTER   ?       ; TLS_DefaultServerCertProvider with the search criteria
+                                    ; of this entry (owned, own selection cache)
 CERT_MAP_ENTRY ends
 ----
 
@@ -70,14 +75,14 @@ CERT_MAP_ENTRY ends
 ----
 GetServerCert(pSNI, dSNILen):
   if pSNI == NULL (no or invalid SNI):
-    → use the default certificate (pDefaultSearchValue)
+    → default certificate: own FindCert (search criteria from SetDefaultCert)
   else:
     → iterate the CertMap, compare the host name (pSNI is lowercase and null-terminated)
-    → match found → load the certificate from the store with this SearchValue
-    → no match → use the default certificate
+    → match found → FindCert of the entry's provider
+    → no match → default certificate (own FindCert)
 
-  → SetSearchCriteria(SearchValue) + FindCert (inherited: store lookup and selection by
-    validity, EKU, private key and latest NotAfter)
+  → FindCert: store lookup and selection by validity, EKU, private key and latest NotAfter,
+    cached per provider object (O20)
   → Return CERT_CONTEXT or NULL
 ----
 
@@ -123,7 +128,10 @@ Recommendation: one for all (like TLS_DefaultServerCertProvider).
 * *No cache*: open the store → look up the certificate → close (on every handshake)
 * *Cache*: load the certificates once, keep them in memory, refresh when needed
 
-Recommendation: no cache in the first version. Optimise when needed.
+Decided by O20 (part 2, level 1): every provider object caches its selection in `FindCert`
+(10 minutes by default, never beyond `NotAfter`); with one provider per entry every host name has
+its own cache entry. The credential cache (level 2, `CredentialCache-Proposal.adoc`) keeps the
+credentials per certificate.
 
 == Dependencies
 

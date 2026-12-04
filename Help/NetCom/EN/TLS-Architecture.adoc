@@ -1068,11 +1068,21 @@ TLS_CertProvider                     (search criteria + store lookup FindCert)
 | `SetStoreScope, dStoreScope`
 | Store location (`CERT_SYSTEM_STORE_CURRENT_USER` / `_LOCAL_MACHINE`).
 
+| `SetCertCacheTime, dSeconds`
+| Cache time of the certificate selection in seconds (default 600, 0 = no cache). Clears the
+  cache, like the other setters.
+
 | `FindCert`
-| Opens the store read-only (`CERT_STORE_READONLY_FLAG or CERT_STORE_OPEN_EXISTING_FLAG`,
-  scope from `dStoreScope`; so it also works without admin rights) and checks every match. Of the
-  certificates that pass `IsCertUsable` and `HasPrivateKey`, the one with the latest `NotAfter`
-  wins; returns the `CERT_CONTEXT` or NULL. No parameters — uses the instance fields.
+| Returns the selection of `SearchStore` and caches it until `min(selection + cache time,
+  NotAfter)`; within this time the store is not opened, parallel callers wait for one search.
+  "No certificate" is not cached. Returns a `CERT_CONTEXT` (the caller frees it) or NULL. No
+  parameters — uses the instance fields.
+
+| `SearchStore`
+| The store search without cache: opens the store read-only (`CERT_STORE_READONLY_FLAG or
+  CERT_STORE_OPEN_EXISTING_FLAG`, scope from `dStoreScope`; so it also works without admin
+  rights) and checks every match. Of the certificates that pass `IsCertUsable` and
+  `HasPrivateKey`, the one with the latest `NotAfter` wins.
 
 | `IsCertUsable, pCertContext`
 | Virtual: valid now (`CertVerifyTimeValidity`) and, if `pRequiredUsage` is set, this EKU

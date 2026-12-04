@@ -591,6 +591,11 @@ EKU gilt für alle Zwecke) und deren privater Schlüssel zugänglich ist. Von di
 Zertifikat mit dem spätesten Ablaufdatum (`NotAfter`), z.B. das erneuerte neben dem alten. Findet
 `FindCert` keines, scheitert der Handshake (Server: `TLS_SERVER_CERT_NOT_PROVIDED`).
 
+`FindCert` behält seine Auswahl standardmäßig 10 Minuten, aber nie über das `NotAfter` des
+Zertifikats hinaus: In dieser Zeit durchsucht es den Store nicht erneut. Ein erneuertes Zertifikat
+wird daher spätestens nach der Cache-Zeit verwendet. `SetCertCacheTime, dSeconds` ändert die Zeit,
+0 schaltet den Cache ab; jeder Setter des Providers leert den Cache.
+
 * Der Thumbprint (`TLS_SEARCH_BY_THUMBPRINT`) bestimmt genau ein Zertifikat und ist die
   empfohlene Suche.
 * Die Suche nach dem Subject ist ein Teilstring-Treffer ohne Beachtung der Groß- und

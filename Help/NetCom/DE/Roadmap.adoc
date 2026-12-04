@@ -92,14 +92,15 @@ Vorgesehen: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` über eine
 [[o20]]
 === O20 – Credentials pro Verbindung (Geplant, niedrig)
 
-Jede Verbindung erzeugt eigene Credentials (`AcquireCredentialsHandle`), server-seitig mit
-Store-Lookup bei jedem ClientHello; das kostet CPU bei jedem Handshake (früher Teil von O10). Die
-Zertifikatsauswahl im Store und der SNI-Vertrag (Teil 1) sind umgesetzt, siehe
+Jede Verbindung erzeugt eigene Credentials (`AcquireCredentialsHandle`); das kostet CPU bei
+jedem Handshake (früher Teil von O10). Die Zertifikatsauswahl im Store und der SNI-Vertrag
+(Teil 1) sind umgesetzt, siehe
 <<done,Bereits umgesetzt>>.
 
 Geplant (Design am 2026-12-04 abgestimmt): ein Credential-Cache in `TLS_Connection_Config`
 (standardmäßig an, abschaltbar) und ein Cache der Zertifikatsauswahl in `TLS_CertProvider`
-(standardmäßig 10 Minuten, einstellbar, nie über `NotAfter` hinaus).
+(standardmäßig 10 Minuten, einstellbar, nie über `NotAfter` hinaus). Der Cache der
+Zertifikatsauswahl ist umgesetzt (`TLS_CertProvider` C.2.2), der Credential-Cache ist offen.
 Details: `Proposals/CredentialCache-Proposal.adoc`.
 
 Die Seriennummer ist nur pro Aussteller eindeutig; eine Suche nach Aussteller und Seriennummer
