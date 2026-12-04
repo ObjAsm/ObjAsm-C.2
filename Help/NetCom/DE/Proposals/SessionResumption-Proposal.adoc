@@ -1,6 +1,6 @@
 = TLS Session Resumption / Session Tickets — Designvorschlag
 :author: ObjAsm
-:revdate: 2026-11-30
+:revdate: 2026-12-04
 :toc:
 
 == Status
@@ -8,6 +8,11 @@
 Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
 Client-seitig einfach umsetzbar. Server-seitig erfordert Architekturänderung
 (Credential-Handle-Sharing).
+
+NOTE: Der Credential-Cache (Server und Client) ist in `CredentialCache-Proposal.adoc` entworfen
+(O20, am 2026-12-04 abgestimmt). Er ersetzt den Abschnitt „Empfohlene Implementierung:
+TLS_Credential Objekt + HashMap-Ableitung“ weiter unten; dieser Vorschlag behält die Session
+Resumption selbst.
 
 == Aktueller Stand
 

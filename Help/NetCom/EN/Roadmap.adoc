@@ -32,9 +32,9 @@ rework (as of November 2026). They stay stable and reappear in the changelog.
 | –   | Thread-safe UI notifications | Idea | <<ui>>
 | O2  | TLS 1.3 with `SCH_CREDENTIALS` | Verify | <<o2>>
 | O8  | No revocation check | Idea | <<o8>>
-| O20 | Credentials per connection (credential cache) | Open | <<o20>>
+| O20 | Credentials per connection (credential cache) | Planned | <<o20>>
 | –   | ALPN | Idea | <<features>>
-| –   | Session resumption / credential cache | Idea | <<features>>
+| –   | Session resumption | Idea | <<features>>
 | –   | Several server certificates by SNI | Idea | <<features>>
 | –   | Client certificate by dialog | Idea | <<features>>
 | –   | Rejecting renegotiation | Idea | <<features>>
@@ -88,16 +88,20 @@ Intended: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` behind a con
 network accesses during the handshake).
 
 [[o20]]
-=== O20 – Credentials per connection (Open, low)
+=== O20 – Credentials per connection (Planned, low)
 
 Every connection acquires its own credentials (`AcquireCredentialsHandle`), on the server side
 with a store lookup on every ClientHello; this costs CPU on every handshake (formerly part of
 O10). The certificate selection in the store and the SNI contract (part 1) are implemented, see
 <<done,Already implemented>>.
 
-Intended: cache credentials, on the server side per SNI (see the session resumption proposal,
-credential cache). The serial number is unique only per issuer; a search by issuer and serial
-number (`CERT_FIND_SUBJECT_CERT`) would be possible, but the thumbprint already covers the need.
+Planned (design agreed on 2026-12-04): a credential cache in `TLS_Connection_Config` (on by
+default, can be switched off) and a cache of the certificate selection in `TLS_CertProvider`
+(10 minutes by default, configurable, never beyond `NotAfter`).
+Details: `Proposals/CredentialCache-Proposal.adoc`.
+
+The serial number is unique only per issuer; a search by issuer and serial number
+(`CERT_FIND_SUBJECT_CERT`) would be possible, but the thumbprint already covers the need.
 
 [[features]]
 == TLS: new features (proposals)
@@ -111,10 +115,10 @@ number (`CERT_FIND_SUBJECT_CERT`) would be possible, but the thumbprint already 
 | `Proposals/ALPN-Proposal.adoc`. Windows 8.1 and later; only concerns `TLS_Connection_Config` and
   `TLS_SChannelContext` (`ApplyConfig`, first ISC call), not NetCom.
 
-| Session resumption and credential cache
+| Session resumption
 | Idea
-| `Proposals/SessionResumption-Proposal.adoc`. Easy on the client side, the server side needs a
-  credential cache; that also helps with O20.
+| `Proposals/SessionResumption-Proposal.adoc`. Easy on the client side; both sides build on the
+  credential cache of O20 (`Proposals/CredentialCache-Proposal.adoc`).
 
 | Several server certificates by SNI (`TLS_MultiCertProvider`)
 | Idea
