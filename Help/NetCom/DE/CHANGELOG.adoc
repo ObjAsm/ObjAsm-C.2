@@ -153,6 +153,14 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   64-Bit-Windows erhalten dort `TRANSPORT_ADDRESS`-Strukturen statt `sockaddr`. `OnAccepted`
   liest die Adressen jetzt mit `GetAcceptExSockaddrs`. `NetComConnection.inc` C.1.10,
   `NetCom.inc` C.1.4 (Prototyp) (O51).
+* Testprogramme: Der Core Test Server stürzte in 32-Bit-Builds unter Last ab (Zugriffsverletzung
+  in `LeaveCriticalSection`). Sein `IsDataComplete?` hatte einen statt der zwei Parameter von
+  `NetComProtocol.IsDataComplete?`; in 32 Bit (stdcall) entfernt die Methode dann zu wenige Bytes
+  vom Stack. Ein Protokoll, das eine Methode neu definiert, muss alle Parameter der Basismethode
+  deklarieren. Der TLS Test Client sendete in WIDE-Builds die SNI „l“ statt des Hostnamens (der
+  Puffer für den Hostnamen war ANSI), dadurch scheiterte die Prüfung des Servernamens
+  (`CERT_E_CN_NO_MATCH`). Die TLS-Testprogramme und der Core Test Server lassen sich wieder als
+  32 Bit bauen (Fehler A2166) (O48, O49, O50).
 
 === Entfernt
 

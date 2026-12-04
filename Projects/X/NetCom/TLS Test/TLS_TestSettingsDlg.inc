@@ -143,7 +143,8 @@ Method TestSettingsDlg.RefillStores, uses xbx xsi
   invoke SendDlgItemMessage, [xsi].hWnd, IDC_SET_CBO_SCOPE, CB_GETCURSEL, 0, 0
   mov ebx, eax
   invoke GetDlgItem, [xsi].hWnd, IDC_SET_CBO_STORE
-  invoke TestFillStoreCombo, xax, ebx, addr cStore
+  mov xcx, xax                                          ;32 bit: invoke uses eax for "addr"
+  invoke TestFillStoreCombo, xcx, ebx, addr cStore
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -214,12 +215,14 @@ Method TestSettingsDlg.CtlsSet, uses xbx xdi xsi
 
   ;System stores of the selected scope (the edit field keeps a custom name)
   invoke GetDlgItem, [xsi].hWnd, IDC_SET_CBO_STORE
-  invoke TestFillStoreCombo, xax, [xdi].TLS_TEST_SETTINGS.dCertScope, \
+  mov xcx, xax                                          ;32 bit: invoke uses eax for "addr"
+  invoke TestFillStoreCombo, xcx, [xdi].TLS_TEST_SETTINGS.dCertScope, \
                              addr [xdi].TLS_TEST_SETTINGS.cCertStore
 
   ;Algorithms offered by SChannel on this host, the configured ones are selected
   invoke GetDlgItem, [xsi].hWnd, IDC_SET_LST_ALGS
-  invoke TestFillAlgList, xax, addr [xdi].TLS_TEST_SETTINGS.cCiphers
+  mov xcx, xax                                          ;32 bit: invoke uses eax for "addr"
+  invoke TestFillAlgList, xcx, addr [xdi].TLS_TEST_SETTINGS.cCiphers
   mov [xsi].bAlgsListed, eax
   .if eax == 0
     invoke SetDlgItemText, [xsi].hWnd, IDC_SET_STC_ALGINFO, \
@@ -289,7 +292,8 @@ Method TestSettingsDlg.CtlsGet, uses xbx xdi xsi
   ;Algorithms: hex list of the selected ALG_IDs (kept unchanged if the list is not available)
   .if [xsi].bAlgsListed != FALSE
     invoke GetDlgItem, [xsi].hWnd, IDC_SET_LST_ALGS
-    invoke TestGetAlgSelection, xax, addr [xdi].TLS_TEST_SETTINGS.cCiphers
+    mov xcx, xax                                        ;32 bit: invoke uses eax for "addr"
+    invoke TestGetAlgSelection, xcx, addr [xdi].TLS_TEST_SETTINGS.cCiphers
     .if SDWORD ptr eax < 0
       invoke MessageBox, [xsi].hWnd, $OfsCStr("Select at most 32 algorithms."), \
                          $OfsCStr("Settings"), MB_OK or MB_ICONERROR

@@ -40,7 +40,7 @@ Object SendDlg,, DialogModal
   DefineVariable    dConnections,   DWORD,      1
   DefineVariable    dRepetitions,   DWORD,      1
   DefineVariable    cText,          CHRA,       BUFFERSIZE dup(0)
-  DefineVariable    cHostName,      CHRA,       256 dup(0)  ;Server hostname for TLS SNI
+  DefineVariable    cHostName,      CHR,        256 dup(0)  ;Server hostname for TLS SNI
   DefineVariable    bNoDelimiter,   DWORD,      FALSE       ;Send without ZTC (limit test)
   DefineVariable    bTrickle,       DWORD,      FALSE       ;Raw TCP handshake trickle
 ObjectEnd
@@ -386,8 +386,8 @@ Method SendDlg.CtlsGet, uses xdi xsi
   invoke StrLRTrim, xdi, xdi
 
   ; Store hostname for TLS SNI
-  invoke StrCopyA, addr [xsi].cHostName, addr cAddress
-  DbgStrA [xsi].cHostName
+  invoke StrCopy, addr [xsi].cHostName, addr cAddress
+  DbgStr [xsi].cHostName
 
   invoke SendMessage, hComboServerAddr, CB_GETCURSEL, 0, 0
   mov [xsi].dComboIndex, eax

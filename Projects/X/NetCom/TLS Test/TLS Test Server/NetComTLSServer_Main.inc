@@ -310,7 +310,8 @@ Method NetComTLSServer.UpdateCaption, uses xsi
   invoke StrECopy, xax, $OfsCStr(" on ")
   invoke StrECopy, xax, [xsi].Server.pLocalHostName
   invoke StrECopy, xax, $OfsCStr(", TLS listening at port ")
-  invoke StrCopy, xax, addr cPortStr
+  mov xcx, xax                                          ;32 bit: invoke uses eax for "addr"
+  invoke StrCopy, xcx, addr cPortStr
   invoke SetWindowText, [xsi].hWnd, addr cCaption
 MethodEnd
 

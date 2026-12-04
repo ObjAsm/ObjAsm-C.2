@@ -150,6 +150,13 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   get `TRANSPORT_ADDRESS` structures there instead of `sockaddr`. `OnAccepted` reads the
   addresses with `GetAcceptExSockaddrs` now. `NetComConnection.inc` C.1.10, `NetCom.inc` C.1.4
   (prototype) (O51).
+* Test programs: the Core Test server crashed in 32-bit builds under load (access violation in
+  `LeaveCriticalSection`). Its `IsDataComplete?` had one parameter instead of the two of
+  `NetComProtocol.IsDataComplete?`; in 32 bit (stdcall) the method then removes too few bytes
+  from the stack. A protocol that redefines a method must declare all parameters of the base
+  method. The TLS Test client sent the SNI "l" instead of the host name in WIDE builds (the host
+  name buffer was ANSI), so the server name check failed (`CERT_E_CN_NO_MATCH`). The TLS Test
+  programs and the Core Test server can be built as 32 bit again (error A2166) (O48, O49, O50).
 
 === Removed
 

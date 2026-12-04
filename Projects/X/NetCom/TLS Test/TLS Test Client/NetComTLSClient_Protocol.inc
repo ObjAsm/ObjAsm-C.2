@@ -349,8 +349,8 @@ Method NetComTLSClientProtocol.OnHandshakeComplete, uses xbx xdi xsi, pConnectio
       mov xdi, pCertContext
       mov xdi, [xdi].CERT_CONTEXT.pCertInfo
       mov pCertInfo, xdi
-      lea xax, [xdi].CERT_INFO.NotBefore
-      invoke FileTimeToSystemTime, xax, addr stNotBefore
+      lea xcx, [xdi].CERT_INFO.NotBefore
+      invoke FileTimeToSystemTime, xcx, addr stNotBefore
       movzx eax, stNotBefore.wYear
       movzx ecx, stNotBefore.wMonth
       movzx edx, stNotBefore.wDay
@@ -361,8 +361,8 @@ Method NetComTLSClientProtocol.OnHandshakeComplete, uses xbx xdi xsi, pConnectio
 
       ; --- Validity: NotAfter ---
       mov xdi, pCertInfo
-      lea xax, [xdi].CERT_INFO.NotAfter
-      invoke FileTimeToSystemTime, xax, addr stNotAfter
+      lea xcx, [xdi].CERT_INFO.NotAfter
+      invoke FileTimeToSystemTime, xcx, addr stNotAfter
       movzx eax, stNotAfter.wYear
       movzx ecx, stNotAfter.wMonth
       movzx edx, stNotAfter.wDay

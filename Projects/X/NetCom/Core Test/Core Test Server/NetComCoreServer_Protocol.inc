@@ -15,7 +15,7 @@ DEFAULT_SERVER_LISTENING_PORT equ $htons(25773)          ; Port used by the Core
 Object NetComCoreServerProtocol,, NetComProtocol
   RedefineVariable ListeningAddr,     {AF_INETX, DEFAULT_SERVER_LISTENING_PORT}
   RedefineMethod  Allocate,           $ObjPtr(NetComConnection)
-  RedefineMethod  IsDataComplete?,    $ObjPtr(NetComConnection)
+  RedefineMethod  IsDataComplete?,    $ObjPtr(NetComConnection), PIOJOB
   RedefineMethod  OnAccepted,         $ObjPtr(NetComConnection)
   RedefineMethod  OnDisconnected,     $ObjPtr(NetComConnection), DWORD, DWORD
   RedefineMethod  ProcessData,        $ObjPtr(NetComConnection), DWORD
@@ -59,13 +59,15 @@ MethodEnd
 ;             derived class examines the received data looking to find a valid delimiter and doing
 ;             protocol enforcement.
 ; Arguments:  Arg1: -> NetComConnection.
+;             Arg2: -> IOJOB (not used, the whole RcvIOJobChain is scanned).
 ; Return:     eax = ERROR_BADPROTOCOL  - The buffer content is not following our protocol.
 ;                   ERROR_USERQUIT     - The user sent a quit message.
 ;                   Positive INT32     - Complete packet length.
 ;                   Zero               - More data needed.
 ; Note:       Search the last ZTC character in all received buffers.
 
-Method NetComCoreServerProtocol.IsDataComplete?, uses xbx xdi, pConnection:$ObjPtr(NetComConnection)
+Method NetComCoreServerProtocol.IsDataComplete?, uses xbx xdi, pConnection:$ObjPtr(NetComConnection), \
+                                                     pIOJob:PIOJOB
   local pRcvIOChain:POINTER
 
 ;  DbgHex pConnection, "NetComCoreServerProtocol.IsDataComplete?", "&PROTOCOL_WND_NAME"
