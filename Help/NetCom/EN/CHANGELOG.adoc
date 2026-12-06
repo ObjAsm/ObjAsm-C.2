@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 
 Notable changes to NetCom and the TLS layer, newest first. Every entry is divided into Added,
 Changed, Fixed and Removed. The versions of the individual objects are in the `Version:` lines of
@@ -30,6 +30,14 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   cache), `TLS_CertProvider.ClearCertCache`, the constant `TLS_CERT_CACHE_TIME_DEFAULT` (600) and
   `TLS_CertProvider.SearchStore` (the store search without cache, formerly the body of
   `FindCert`). `TLS_CertProvider.inc` C.2.2 (O20).
+* Credential cache: `TLS_Connection_Config.SetCredentialCache` (TRUE = default, FALSE = one
+  credential handle per connection as before), `GetCredentialCache` and `FlushCredentialCache`;
+  the abstract class `TLS_CredentialCache` (method `Flush`) for the cache of a TLS engine, owned by
+  the config (field `pCredentialCache`); its SChannel implementation `TLS_SChannelCredCache`. The
+  new file `TLS_SChannelCredCache.inc` is included by `TLS_SChannelContext.inc` and compiled into
+  its library, applications load nothing extra. New object IDs `TLS_CredentialCacheID` and
+  `TLS_SChannelCredCacheID`. `TLS_Connection_Config.inc` C.2.4, `TLS_SChannelContext.inc` C.2.14,
+  `TLS_SChannelCredCache.inc` C.1.0 (O20).
 
 === Changed
 
@@ -92,8 +100,31 @@ New entries go under "Unreleased" first and get a date when they are merged. The
   and parallel callers wait for one search. A renewed certificate in the store is used after the
   cache time at the latest; "no certificate" is not cached; the setters clear the cache. Both
   default providers use `FindCert`, so a server no longer searches the store and opens private
-  keys on every ClientHello. `TLS_CertProvider.inc` C.2.2 (O20, part 2: certificate selection
-  cache; the credential cache follows).
+  keys on every ClientHello. `TLS_CertProvider.inc` C.2.2 (O20, part 2, level 1: certificate
+  selection cache).
+* TLS contexts that get the same `TLS_Connection_Config` share the SSPI credential handle: one
+  `AcquireCredentialsHandle` per certificate and parameter set instead of one per connection
+  (server: per ClientHello, with access to the private key; client: per connection and once more
+  for a client certificate). The key contains everything that goes into the `SCHANNEL_CRED`
+  (usage, certificate thumbprint, protocols, flags, session lifespan, cipher strengths, cipher
+  suites), so a context with its own values gets its own handle. The setters of values that go
+  into the credentials (`SetAllowedProtocols`, `SetCipherSuites`, `SetServerCertProvider`,
+  `SetClientCertProvider`) and `SetCredentialCache` empty the cache; a handle still in use is
+  freed by its last connection. The handle of an expired certificate is freed as soon as no
+  connection uses it any more; a renewed certificate gets its own handle. Contract: the config
+  now has to outlive every TLS context that received it in `ApplyConfig` (the context returns its
+  credentials to the cache of the config in `Done`); before, it only had to live while
+  connections were set up. Without a config or with `SetCredentialCache, FALSE` nothing changes.
+  Test program in 64A/64W/32A/32W (63 checks each): sharing, key, expiry, renewal, setters, cache
+  switched off, 8 threads x 5000 contexts with one handle (about 16 ms; without the cache
+  8 x 25 contexts take about 60 ms). `TLS_Connection_Config.inc` C.2.4,
+  `TLS_SChannelContext.inc` C.2.14 (O20).
+* Side effect of the shared handle: a server resumes TLS 1.2 sessions of earlier connections
+  (session ID, SChannel default lifetime). With one handle per connection SChannel did not
+  (measured: `openssl s_client -reconnect` before 6 full handshakes, now 1 full and 5 resumed).
+  The certificate check runs on resumed handshakes too: with mutual authentication the server
+  validates the client certificate of the session again, a resumed session without a client
+  certificate is rejected. The client keeps session resumption off (`dwSessionLifespan = 1`).
 
 === Fixed
 

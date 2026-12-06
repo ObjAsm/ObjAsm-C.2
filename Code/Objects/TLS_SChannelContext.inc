@@ -1,13 +1,21 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.13
+; Version:    C.2.14
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/secauthn/schannel
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
+;             Includes TLS_SChannelCredCache.inc (credential cache, compiled into this library).
+;             Version C.2.14, December 2026
+;               - Credential cache (O20 part 2): with a TLS_Connection_Config whose cache is on
+;                 (default), ApplyConfig takes the TLS_SChannelCredCache of the config (created on
+;                 first use) and the context uses the shared credential handle of its entry
+;                 instead of an own AcquireCredentialsHandle per handshake. New StaticMethods
+;                 AcquireCredentials and ReleaseCredentials; Done releases the entry, it never
+;                 frees a shared handle. Without a config or with the cache off: unchanged.
 ;             Version C.2.13
 ;               - New SendData: fragments application data into records of at most
 ;                 cbMaximumMessage BYTEs, encrypts them and queues every record with
@@ -453,6 +461,8 @@ endif
 ; Note: pTargetName is always ANSI, therefore the ANSI variants of AcquireCredentialsHandle,
 ;       InitializeSecurityContext and QueryContextAttributes are called explicitly.
 
+include TLS_SChannelCredCache.inc       ; Credential cache (needs the SSPI definitions above)
+
 
 ; ==================================================================================================
 ;    Handshake Buffer Constants
@@ -469,10 +479,13 @@ TLS_HANDSHAKE_BUFFER_SIZE   equ   TLS_MAX_RECORD_SIZE
 ; --------------------------------------------------------------------------------------------------
 ; Object:     TLS_SChannelContext
 ; Purpose:    SChannel/SSPI-based implementation of TLS_Context.
-;             Manages per-connection SSPI credential and security context handles,
+;             Manages the SSPI credential and security context handles of a connection,
 ;             internal reassembly buffer (receive direction) and encryption buffer
 ;             (send direction) for TLS record processing.
 ; Notes:      - Call Init to initialize all variables.
+;             - Credentials: with the credential cache of the config (pCredCache) the context
+;               uses the shared handle of a TLS_SChannelCredCache entry (pCredEntry) and releases
+;               the entry; otherwise it acquires and frees an own handle.
 ;             - After a successful handshake, call AllocateBuffers to set up internal buffers
 ;               based on the negotiated StreamSizes.
 ;             - Call Done or FreeBuffers to release allocated memory.
@@ -509,12 +522,16 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    SendRejectAlert,    POINTER, DWORD  ; pClientHello, dDataSize (alert in clear)
   StaticMethod    CopySNIHostname,    POINTER, DWORD, POINTER ; pSource, dLength, pDest -> eax = length
   StaticMethod    AbortConnection,    POINTER, DWORD  ; pConnection, dError (0 = no OnError)
+  StaticMethod    AcquireCredentials, DWORD, POINTER, POINTER ; dUsage, pSchannelCred, pCertContext -> eax = SECURITY_STATUS
+  StaticMethod    ReleaseCredentials
 
   ; SSPI-Handles
-  DefineVariable  hCredential,        CredHandle,     {}
+  DefineVariable  hCredential,        CredHandle,     {}  ;Own handle or copy of the cache entry's
   DefineVariable  hSecurityContext,    CtxtHandle,     {}
   DefineVariable  bCredentialValid,   DWORD,          FALSE
   DefineVariable  bContextValid,      DWORD,          FALSE
+  DefineVariable  pCredCache,         POINTER,        NULL  ;TLS_SChannelCredCache of the config or NULL
+  DefineVariable  pCredEntry,         POINTER,        NULL  ;Entry in use (hCredential is shared) or NULL
 
   ; TLS state
   DefineVariable  dState,             DWORD,          TLS_STATE_NONE
@@ -574,9 +591,11 @@ Method TLS_SChannelContext.Init, uses xsi, pOwner:POINTER
   mov [xsi].hSecurityContext.dwLower, xax
   mov [xsi].hSecurityContext.dwUpper, xax
 
-  ; Reset validity flags
+  ; Reset validity flags and the credential cache
   mov [xsi].bCredentialValid, FALSE
   mov [xsi].bContextValid, FALSE
+  mov [xsi].pCredCache, NULL
+  mov [xsi].pCredEntry, NULL
 
   ; Reset state
   mov [xsi].dState, TLS_STATE_NONE
@@ -633,12 +652,8 @@ Method TLS_SChannelContext.Done, uses xbx xsi
     mov [xsi].bContextValid, FALSE
   .endif
 
-  ; Free credentials handle if valid
-  .if [xsi].bCredentialValid != FALSE
-    lea xbx, [xsi].hCredential
-    invoke FreeCredentialsHandle, xbx
-    mov [xsi].bCredentialValid, FALSE
-  .endif
+  ; Release the credentials (cache entry or own handle)
+  OCall xsi.ReleaseCredentials
 
   ; Call parent Done
   ACall xsi.Done
@@ -767,9 +782,12 @@ MethodEnd
 ;             The config is read under its shared lock (LockRead): the context gets one
 ;             consistent state, and a setter of another thread cannot free the target name or
 ;             the cipher suite array while they are copied. The owned fields have no getter.
+;             Credential cache: with bCredentialCache the context uses the TLS_SChannelCredCache
+;             of the config (pCredentialCache). The first context creates it; lock cmpxchg
+;             publishes it, because other contexts may read the config at the same time.
 
-Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
-  local pAlgs:POINTER, dCount:DWORD
+Method TLS_SChannelContext.ApplyConfig, uses xbx xdi xsi, pConfig:POINTER
+  local pAlgs:POINTER, dCount:DWORD, pCache:POINTER
 
   SetObject xsi
   mov xbx, pConfig
@@ -819,6 +837,31 @@ Method TLS_SChannelContext.ApplyConfig, uses xbx xsi, pConfig:POINTER
 
   ; Mutual authentication flag (server side: request + require a client certificate)
   OCall xsi.SetMutualAuth, [xbx].$Obj(TLS_Connection_Config).bMutualAuth
+
+  ; Credential cache of the config (owned by the config, created by the first context)
+  .if [xsi].pCredEntry == NULL                          ;Not while an entry is in use
+    mov [xsi].pCredCache, NULL
+    .if [xbx].$Obj(TLS_Connection_Config).bCredentialCache != FALSE
+      mov xax, [xbx].$Obj(TLS_Connection_Config).pCredentialCache
+      .if xax == NULL
+        New TLS_SChannelCredCache
+        .if xax != NULL
+          mov xdi, xax
+          OCall xdi::TLS_SChannelCredCache.Init, xbx
+          xor eax, eax                                  ;Expected: no cache yet
+          lock cmpxchg [xbx].$Obj(TLS_Connection_Config).pCredentialCache, xdi
+          .if ZERO?
+            mov xax, xdi                                ;Ours is the cache of the config now
+          .else
+            mov pCache, xax                             ;Another context was faster: use its cache
+            Destroy xdi
+            mov xax, pCache
+          .endif
+        .endif
+      .endif
+      mov [xsi].pCredCache, xax
+    .endif
+  .endif
 
   OCall xbx::TLS_Connection_Config.UnlockRead
 MethodEnd
@@ -1655,7 +1698,6 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
   local dStatus:DWORD
   local pCertContext:POINTER
   local SchannelCred:SCHANNEL_CRED
-  local tsCredExpiry:TimeStamp
   local pSNIHostname:POINTER
   local dSNILen:DWORD
   local bClientCertTried:DWORD
@@ -1776,14 +1818,8 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     .endif
     mov pCertContext, xax
 
-    ; Free existing credentials
-    .if [xsi].bCredentialValid != FALSE
-      lea xbx, [xsi].hCredential
-      invoke FreeCredentialsHandle, xbx
-      mov [xsi].bCredentialValid, FALSE
-    .endif
-
-    ; Recreate credentials with the client certificate
+    ; Recreate credentials with the client certificate (AcquireCredentials releases the current
+    ; ones: an own handle is freed, a cache entry released)
     invoke MemZero, addr SchannelCred, sizeof SCHANNEL_CRED
     mov SchannelCred.dwVersion, SCHANNEL_CRED_VERSION
     mov SchannelCred.cCreds, 1
@@ -1795,17 +1831,7 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
     m2m SchannelCred.palgSupportedAlgs, [xsi].pAllowedCipherSuites, xax
     m2m SchannelCred.cSupportedAlgs, [xsi].dCipherSuiteCount, eax
 
-    lea xbx, [xsi].hCredential
-    invoke AcquireCredentialsHandleA, \
-           NULL, \
-           $OfsCStrA("Microsoft Unified Security Protocol Provider"), \
-           SECPKG_CRED_OUTBOUND, \
-           NULL, \
-           addr SchannelCred, \
-           NULL, \
-           NULL, \
-           xbx, \
-           addr tsCredExpiry
+    OCall xsi.AcquireCredentials, SECPKG_CRED_OUTBOUND, addr SchannelCred, pCertContext
     mov dStatus, eax
 
     ; SChannel holds its own reference to the certificate
@@ -1815,7 +1841,6 @@ Method TLS_SChannelContext.ProcessHandshakeData, uses xbx xdi xsi, pData:POINTER
       m2m [xsi].dLastError, dStatus, eax
       jmp @@HandshakeFailed
     .endif
-    mov [xsi].bCredentialValid, TRUE
 
     ; Retry InitializeSecurityContext with the same input data
     jmp @@RetryISC
@@ -2529,7 +2554,8 @@ MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_SChannelContext.InitCredentials
-; Purpose:    Initializes SSPI credentials via AcquireCredentialsHandle.
+; Purpose:    Initializes SSPI credentials (AcquireCredentials: shared handle of the credential
+;             cache or an own AcquireCredentialsHandle).
 ;             In client mode (SECPKG_CRED_OUTBOUND): Creates anonymous credentials without a
 ;             certificate. In server mode (SECPKG_CRED_INBOUND): Obtains the server certificate
 ;             from the configured TLS_ServerCertProvider and uses it for credential creation.
@@ -2542,7 +2568,6 @@ MethodEnd
 Method TLS_SChannelContext.InitCredentials, uses xbx xsi, dUsage:DWORD, pSNIHostname:POINTER, dSNILen:DWORD
   local SchannelCred:SCHANNEL_CRED
   local pCertContext:POINTER
-  local tsExpiry:TimeStamp
   local dACHStatus:DWORD
 
   SetObject xsi
@@ -2620,19 +2645,8 @@ Method TLS_SChannelContext.InitCredentials, uses xbx xsi, dUsage:DWORD, pSNIHost
   m2m SchannelCred.palgSupportedAlgs, [xsi].pAllowedCipherSuites, xax
   m2m SchannelCred.cSupportedAlgs, [xsi].dCipherSuiteCount, eax
 
-  ; Call AcquireCredentialsHandle
-  lea xbx, [xsi].hCredential
-  invoke AcquireCredentialsHandleA, \
-         NULL, \                              ; pszPrincipal
-         $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
-         dUsage, \                            ; fCredentialUse
-         NULL, \                              ; pvLogonID
-         addr SchannelCred, \                 ; pAuthData
-         NULL, \                              ; pGetKeyFn
-         NULL, \                              ; pvGetKeyArgument
-         xbx, \                               ; phCredential
-         addr tsExpiry                        ; ptsExpiry
-
+  ; Acquire the credentials: shared handle of the credential cache or an own handle
+  OCall xsi.AcquireCredentials, dUsage, addr SchannelCred, pCertContext
   mov dACHStatus, eax
 
   ; SChannel holds its own reference to the server certificate => release ours
@@ -2640,19 +2654,89 @@ Method TLS_SChannelContext.InitCredentials, uses xbx xsi, dUsage:DWORD, pSNIHost
     invoke CertFreeCertificateContext, pCertContext
   .endif
 
-  ; Check result (SECURITY_STATUS, SEC_E_OK = 0)
+  ; Check result (SECURITY_STATUS, SEC_E_OK = 0); AcquireCredentials set bCredentialValid
   mov eax, dACHStatus
   .if eax == 0
-    mov [xsi].bCredentialValid, TRUE
     mov eax, OBJ_OK
   .else
     mov [xsi].dLastError, eax
-    mov [xsi].bCredentialValid, FALSE
 ;   DbgWarning "TLS: InitCredentials failed"
     mov eax, TLS_CREDENTIAL_ERROR
   .endif
 
 @@Exit:
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.AcquireCredentials
+; Purpose:    Releases the current credentials and acquires new ones: with a credential cache
+;             (pCredCache, from the config) the shared handle of its entry, otherwise an own
+;             handle (AcquireCredentialsHandle).
+; Arguments:  Arg1: dUsage - SECPKG_CRED_INBOUND (server) or SECPKG_CRED_OUTBOUND (client).
+;             Arg2: -> SCHANNEL_CRED.
+;             Arg3: -> CERT_CONTEXT in paCred of the SCHANNEL_CRED or NULL.
+; Return:     eax = SECURITY_STATUS; with SEC_E_OK hCredential and bCredentialValid are set.
+; Note:       The caller keeps its reference to the certificate context and frees it.
+
+Method TLS_SChannelContext.AcquireCredentials, uses xbx xsi, dUsage:DWORD, pSchannelCred:POINTER, \
+                                                pCertContext:POINTER
+  local pEntry:POINTER, tsExpiry:TimeStamp
+
+  SetObject xsi
+  OCall xsi.ReleaseCredentials
+
+  .if [xsi].pCredCache != NULL
+    ; Shared handle: the context keeps a copy of the handle and the entry for Release
+    OCall [xsi].pCredCache::TLS_SChannelCredCache.Acquire, dUsage, pSchannelCred, \
+                                                          pCertContext, addr pEntry
+    .if eax == SEC_E_OK
+      mov xbx, pEntry
+      mov [xsi].pCredEntry, xbx
+      mov xcx, [xbx].TLS_CRED_ENTRY.hCredential.dwLower
+      mov [xsi].hCredential.dwLower, xcx
+      mov xcx, [xbx].TLS_CRED_ENTRY.hCredential.dwUpper
+      mov [xsi].hCredential.dwUpper, xcx
+      mov [xsi].bCredentialValid, TRUE
+    .endif
+  .else
+    ; Own handle
+    lea xbx, [xsi].hCredential
+    invoke AcquireCredentialsHandleA, \
+           NULL, \                              ; pszPrincipal
+           $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
+           dUsage, \                            ; fCredentialUse
+           NULL, \                              ; pvLogonID
+           pSchannelCred, \                     ; pAuthData
+           NULL, \                              ; pGetKeyFn
+           NULL, \                              ; pvGetKeyArgument
+           xbx, \                               ; phCredential
+           addr tsExpiry                        ; ptsExpiry
+    .if eax == SEC_E_OK
+      mov [xsi].bCredentialValid, TRUE
+    .endif
+  .endif
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.ReleaseCredentials
+; Purpose:    Releases the credentials of the context: a cache entry is released (the cache frees
+;             the shared handle), an own handle is freed.
+; Arguments:  None.
+; Return:     Nothing.
+
+Method TLS_SChannelContext.ReleaseCredentials, uses xbx xsi
+  SetObject xsi
+  .if [xsi].pCredEntry != NULL
+    OCall [xsi].pCredCache::TLS_SChannelCredCache.Release, [xsi].pCredEntry
+    mov [xsi].pCredEntry, NULL
+  .elseif [xsi].bCredentialValid != FALSE
+    lea xbx, [xsi].hCredential
+    invoke FreeCredentialsHandle, xbx
+  .endif
+  mov [xsi].bCredentialValid, FALSE
+  xor eax, eax
+  mov [xsi].hCredential.dwLower, xax
+  mov [xsi].hCredential.dwUpper, xax
 MethodEnd
 
 ; ==================================================================================================

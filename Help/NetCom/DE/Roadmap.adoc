@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 
 == Zweck
 
@@ -32,7 +32,6 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
 | O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
-| O20 | Credentials pro Verbindung (Credential-Cache) | Geplant | <<o20>>
 | –   | ALPN | Idee | <<features>>
 | –   | Session Resumption | Idee | <<features>>
 | –   | Mehrere Server-Zertifikate per SNI | Idee | <<features>>
@@ -89,23 +88,6 @@ erkannt.
 Vorgesehen: optional `CERT_CHAIN_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT` über einen Config-Schalter
 (kostet Netzwerkzugriffe beim Handshake).
 
-[[o20]]
-=== O20 – Credentials pro Verbindung (Geplant, niedrig)
-
-Jede Verbindung erzeugt eigene Credentials (`AcquireCredentialsHandle`); das kostet CPU bei
-jedem Handshake (früher Teil von O10). Die Zertifikatsauswahl im Store und der SNI-Vertrag
-(Teil 1) sind umgesetzt, siehe
-<<done,Bereits umgesetzt>>.
-
-Geplant (Design am 2026-12-04 abgestimmt): ein Credential-Cache in `TLS_Connection_Config`
-(standardmäßig an, abschaltbar) und ein Cache der Zertifikatsauswahl in `TLS_CertProvider`
-(standardmäßig 10 Minuten, einstellbar, nie über `NotAfter` hinaus). Der Cache der
-Zertifikatsauswahl ist umgesetzt (`TLS_CertProvider` C.2.2), der Credential-Cache ist offen.
-Details: `Proposals/CredentialCache-Proposal.adoc`.
-
-Die Seriennummer ist nur pro Aussteller eindeutig; eine Suche nach Aussteller und Seriennummer
-(`CERT_FIND_SUBJECT_CERT`) wäre möglich, der Thumbprint deckt den Bedarf aber schon ab.
-
 [[features]]
 == TLS: neue Funktionen (Proposals)
 
@@ -120,8 +102,9 @@ Die Seriennummer ist nur pro Aussteller eindeutig; eine Suche nach Aussteller un
 
 | Session Resumption
 | Idee
-| `Proposals/SessionResumption-Proposal.adoc`. Client-seitig einfach; beide Seiten bauen auf dem
-  Credential-Cache aus O20 auf (`Proposals/CredentialCache-Proposal.adoc`).
+| `Proposals/SessionResumption-Proposal.adoc`. Seit dem Credential-Cache (O20) nimmt ein Server
+  TLS-1.2-Sessions wieder auf (Session-ID). Offen: Session Resumption auf der Client-Seite
+  (einstellbare Session-Lebensdauer), TLS 1.3.
 
 | Mehrere Server-Zertifikate per SNI (`TLS_MultiCertProvider`)
 | Idee
@@ -179,6 +162,10 @@ Zur Einordnung der Proposals:
 * Record-Verarbeitung im TLS-Kontext (`TLS_Context.SendData` / `ProcessReceived`), NetCom ohne
   Zugriff auf den Reassembly-Buffer (O40, O41): `TLS-Architecture.adoc`, Abschnitt
   „Schichtgrenze NetCom / TLS-Kontext“.
+* Credentials pro Verbindung (O20, Teil 2): Die Provider cachen ihre Zertifikatsauswahl, und
+  Kontexte mit derselben Config teilen sich das SSPI-Credential-Handle (Credential-Cache):
+  `TLS-Architecture.adoc`, Abschnitt „Credential-Cache“, und
+  `Proposals/CredentialCache-Proposal.adoc`.
 
 == Vorgehen bei Änderungen
 

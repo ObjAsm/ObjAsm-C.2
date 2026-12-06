@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_Connection_Config.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.3
+; Version:    C.2.4
 ; Purpose:    TLS configuration container for NetCom connections.
 ;             Bundles all TLS settings needed by a connection for the handshake phase.
 ;             Read-Only from the connection's perspective. Can be shared across multiple
@@ -18,6 +18,14 @@
 ;               NetComProtocol.OnConfigureTLS to TLS_Context.ApplyConfig. Load it after
 ;               TLS_Context and before TLS_SChannelContext (MakeObjects or LoadObjects).
 ;             - Needs SRWLOCK (synchapi.inc, Windows Vista or later).
+;             - pCredentialCache is OWNED: the TLS engine creates it on first use (see
+;               TLS_SChannelContext.ApplyConfig), Done destroys it. The config outlives every
+;               connection, so does its cache. Lock order: config lock -> cache lock.
+;             Version C.2.4, December 2026
+;               - Credential cache (O20 part 2): bCredentialCache (default TRUE, SetCredentialCache,
+;                 GetCredentialCache) and the owned pCredentialCache, an engine object derived
+;                 from the new abstract TLS_CredentialCache. SetAllowedProtocols, SetCipherSuites,
+;                 SetClientCertProvider, SetServerCertProvider and SetCredentialCache flush it.
 ;             Version C.2.3
 ;               - Thread safe: SRWLOCK, setters exclusive, LockRead/UnlockRead (shared) for
 ;                 readers. A setter of another thread freed the target name or the cipher suite
@@ -42,6 +50,22 @@ ifdef ??NetComTlsDefsOnly                               ;Set by NetCom.inc (defi
   @Err <TLS_Connection_Config Error: load TLS_Context before NetCom>
 endif
 
+; --------------------------------------------------------------------------------------------------
+; Object:     TLS_CredentialCache
+; Purpose:    Abstract base of the credential cache of a TLS engine (SChannel:
+;             TLS_SChannelCredCache). A TLS_Connection_Config owns one instance and calls Flush
+;             when a value that goes into the credentials changes.
+; Notes:      Flush runs under the exclusive lock of the config: it must not call the config.
+
+Object TLS_CredentialCache, TLS_CredentialCacheID, Primer
+  VirtualAbstract Flush                                   ; Discard the cached credentials
+ObjectEnd
+
+
+; --------------------------------------------------------------------------------------------------
+; Object:     TLS_Connection_Config
+; Purpose:    Shareable TLS settings of NetCom connections (see the file header).
+
 Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   RedefineMethod  Init,                 POINTER
   RedefineMethod  Done
@@ -55,10 +79,12 @@ Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   VirtualMethod   SetServerCertProvider,POINTER           ; -> TLS_ServerCertProvider
   VirtualMethod   SetVerifyServerName,  DWORD             ; TRUE/FALSE
   VirtualMethod   SetMutualAuth,        DWORD             ; TRUE/FALSE (server requests client cert)
+  VirtualMethod   SetCredentialCache,   DWORD             ; TRUE (default) / FALSE
 
   ; --- Readers: shared lock for a consistent state and for the owned fields ---
   StaticMethod    LockRead                                ; Shared lock (setters wait)
   StaticMethod    UnlockRead
+  StaticMethod    FlushCredentialCache                    ; Call under the exclusive lock
 
   ; --- Getter methods (single values, also without LockRead) ---
   VirtualMethod   GetAllowedProtocols                     ; eax = bitmask
@@ -67,6 +93,7 @@ Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   VirtualMethod   GetServerCertProvider                   ; xax -> Provider or NULL
   VirtualMethod   GetVerifyServerName                     ; eax = TRUE/FALSE
   VirtualMethod   GetMutualAuth                           ; eax = TRUE/FALSE
+  VirtualMethod   GetCredentialCache                      ; eax = TRUE/FALSE
 
   ; --- Instance Variables ---
   DefineVariable  pTargetName,          POINTER,  NULL    ; Heap-copied hostname (owned)
@@ -78,6 +105,8 @@ Object TLS_Connection_Config, TLS_Connection_ConfigID, Primer
   DefineVariable  pServerCertProvider,  POINTER,  NULL    ; Reference (not owned)
   DefineVariable  bVerifyServerName,    DWORD,    TRUE
   DefineVariable  bMutualAuth,          DWORD,    FALSE
+  DefineVariable  bCredentialCache,     DWORD,    TRUE    ; Contexts share credential handles
+  DefineVariable  pCredentialCache,     POINTER,  NULL    ; TLS_CredentialCache of the engine (owned)
   DefineVariable  SRWLock,              SRWLOCK,  {}      ; Setters exclusive, readers shared
 ObjectEnd
 
@@ -109,18 +138,22 @@ Method TLS_Connection_Config.Init, uses xsi, pOwner:POINTER
   mov [xsi].pServerCertProvider, NULL
   mov [xsi].bVerifyServerName, TRUE
   mov [xsi].bMutualAuth, FALSE
+  mov [xsi].bCredentialCache, TRUE
+  mov [xsi].pCredentialCache, NULL
   xor eax, eax
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
 ; Method:     TLS_Connection_Config.Done
-; Purpose:    Frees owned resources (copied hostname and cipher suite array).
+; Purpose:    Frees owned resources (credential cache, copied hostname and cipher suite array).
 ; Arguments:  None.
 ; Return:     Nothing.
 ; Note:       No lock: no other thread may use the config any more (the SRWLOCK needs no cleanup).
 
 Method TLS_Connection_Config.Done, uses xsi
   SetObject xsi
+  Destroy [xsi].pCredentialCache
+  mov [xsi].pCredentialCache, NULL
   .if [xsi].pTargetName != NULL
     invoke StrDispose, [xsi].pTargetName
     mov [xsi].pTargetName, NULL
@@ -170,11 +203,13 @@ MethodEnd
 ; Purpose:    Sets the allowed TLS protocol version bitmask.
 ; Arguments:  Arg1: Protocol bitmask (combination of SP_PROT_TLS1_x constants).
 ; Return:     Nothing.
+; Note:       Flushes the credential cache.
 
 Method TLS_Connection_Config.SetAllowedProtocols, uses xsi, dProtocolMask:DWORD
   SetObject xsi
   invoke AcquireSRWLockExclusive, addr [xsi].SRWLock
   m2m [xsi].dAllowedProtocols, dProtocolMask, eax
+  OCall xsi.FlushCredentialCache
   invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
 MethodEnd
 
@@ -188,7 +223,7 @@ MethodEnd
 ;             Arg2: Number of elements.
 ; Return:     eax = OBJ_OK on success, TLS_BUFFER_ALLOC_FAILED if the copy failed.
 ; Note:       The copy is made outside the lock, the old array is freed after the swap, when no
-;             reader can use it any more.
+;             reader can use it any more. Flushes the credential cache.
 
 Method TLS_Connection_Config.SetCipherSuites, uses xbx xdi xsi, pAlgIDs:POINTER, dCount:DWORD
   local pPrevious:POINTER
@@ -213,6 +248,7 @@ Method TLS_Connection_Config.SetCipherSuites, uses xbx xdi xsi, pAlgIDs:POINTER,
   m2m pPrevious, [xsi].pCipherSuites, xax
   mov [xsi].pCipherSuites, xbx
   mov [xsi].dCipherSuiteCount, edi
+  OCall xsi.FlushCredentialCache
   invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
   .if pPrevious != NULL
     MemFree pPrevious
@@ -242,11 +278,13 @@ MethodEnd
 ; Purpose:    Sets the client certificate provider reference (not owned).
 ; Arguments:  Arg1: -> TLS_ClientCertProvider (or NULL).
 ; Return:     Nothing.
+; Note:       Flushes the credential cache.
 
 Method TLS_Connection_Config.SetClientCertProvider, uses xsi, pProvider:POINTER
   SetObject xsi
   invoke AcquireSRWLockExclusive, addr [xsi].SRWLock
   m2m [xsi].pClientCertProvider, pProvider, xax
+  OCall xsi.FlushCredentialCache
   invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
 MethodEnd
 
@@ -255,11 +293,13 @@ MethodEnd
 ; Purpose:    Sets the server certificate provider reference (not owned).
 ; Arguments:  Arg1: -> TLS_ServerCertProvider (or NULL).
 ; Return:     Nothing.
+; Note:       Flushes the credential cache.
 
 Method TLS_Connection_Config.SetServerCertProvider, uses xsi, pProvider:POINTER
   SetObject xsi
   invoke AcquireSRWLockExclusive, addr [xsi].SRWLock
   m2m [xsi].pServerCertProvider, pProvider, xax
+  OCall xsi.FlushCredentialCache
   invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
 MethodEnd
 
@@ -287,6 +327,41 @@ Method TLS_Connection_Config.SetMutualAuth, uses xsi, bMutual:DWORD
   invoke AcquireSRWLockExclusive, addr [xsi].SRWLock
   m2m [xsi].bMutualAuth, bMutual, eax
   invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Connection_Config.SetCredentialCache
+; Purpose:    Switches the credential cache on (default) or off. With the cache, the contexts of
+;             this config share one SSPI credential handle per certificate and parameter set;
+;             without it, every context acquires its own handle on every handshake.
+; Arguments:  Arg1: TRUE/FALSE.
+; Return:     Nothing.
+; Note:       Flushes the credential cache. Applies to contexts that receive the config later
+;             (ApplyConfig); a context keeps the credentials it has.
+
+Method TLS_Connection_Config.SetCredentialCache, uses xsi, bCache:DWORD
+  SetObject xsi
+  invoke AcquireSRWLockExclusive, addr [xsi].SRWLock
+  m2m [xsi].bCredentialCache, bCache, eax
+  OCall xsi.FlushCredentialCache
+  invoke ReleaseSRWLockExclusive, addr [xsi].SRWLock
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Connection_Config.FlushCredentialCache
+; Purpose:    Discards the cached credentials (TLS_CredentialCache.Flush), if there is a cache.
+;             Contexts that use an entry keep it until they end.
+; Arguments:  None.
+; Return:     Nothing.
+; Note:       Call under the exclusive lock (the setters do): ApplyConfig publishes the cache
+;             under the shared lock. Lock order: config lock -> cache lock.
+
+Method TLS_Connection_Config.FlushCredentialCache, uses xsi
+  SetObject xsi
+  mov xax, [xsi].pCredentialCache
+  .if xax != NULL
+    OCall xax::TLS_CredentialCache.Flush
+  .endif
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -384,6 +459,17 @@ MethodEnd
 Method TLS_Connection_Config.GetMutualAuth
   SetObject xcx
   mov eax, [xcx].bMutualAuth
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_Connection_Config.GetCredentialCache
+; Purpose:    Returns whether the credential cache is switched on.
+; Arguments:  None.
+; Return:     eax = TRUE/FALSE.
+
+Method TLS_Connection_Config.GetCredentialCache
+  SetObject xcx
+  mov eax, [xcx].bCredentialCache
 MethodEnd
 
 endif

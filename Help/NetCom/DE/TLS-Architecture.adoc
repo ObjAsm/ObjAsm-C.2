@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-basiertes Receive
 :author: ObjAsm
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 
 == Überblick
 
@@ -596,6 +596,14 @@ den Windows TLS-Session-Cache. Ohne dies kann SChannel Session-Resumption
 versuchen und verschlüsselte Daten senden die der frische Security-Context
 nicht entschlüsseln kann (`SEC_E_INVALID_TOKEN`).
 
+Auf der Server-Seite setzt das `SCHANNEL_CRED` keine Lebensdauer (0 = SChannel-Standard). Seit die
+Kontexte sich das Credential-Handle teilen (<<cred-cache>>, O20), nimmt SChannel TLS-1.2-Sessions
+früherer Verbindungen wieder auf (Session-ID); mit einem Handle pro Verbindung tat es das nicht.
+`ValidatePeer` läuft bei einem wieder aufgenommenen Handshake wie bei einem vollen: Mit
+`bMutualAuth` prüft der Server das Client-Zertifikat der Session erneut, eine Session ohne
+Client-Zertifikat wird abgelehnt (getestet mit `openssl s_client -tls1_2 -reconnect`, mit und ohne
+Client-Zertifikat).
+
 == SNI (Server Name Indication)
 
 Der Hostname wird über `TLS_Connection_Config.SetTargetName` gesetzt. Die Methode akzeptiert
@@ -763,7 +771,8 @@ Danach `NetCom` und die übrigen TLS-Objekte:
 * `TLS_CertProvider` → Gemeinsame Basisklasse der Cert-Provider (Suchkriterien + Store-Lookup)
 * `TLS_ClientCertProvider` → Client-Zertifikats-Provider Basisklasse (erbt von TLS_CertProvider)
 * `TLS_ServerCertProvider` → Server-Zertifikats-Provider Basisklasse (erbt von TLS_CertProvider)
-* `TLS_SChannelContext` → SChannel/SSPI-Implementierung (nach `TLS_Connection_Config` und `NetCom`)
+* `TLS_SChannelContext` → SChannel/SSPI-Implementierung (nach `TLS_Connection_Config` und `NetCom`),
+  einschließlich seines Credential-Caches `TLS_SChannelCredCache` (`TLS_SChannelCredCache.inc`)
 
 Das gilt für `MakeObjects` (Quelltext) wie für `LoadObjects` (vorkompilierte Libraries). Wird
 `TLS_Context` erst nach `NetCom` geladen, bricht der Assembler mit
@@ -851,6 +860,15 @@ Problem der verstreuten und zeitlich unsauberen TLS-Konfiguration.
 | `bMutualAuth`
 | DWORD
 | TRUE/FALSE – Client-Zertifikat anfordern und verlangen (Server)
+
+| `bCredentialCache`
+| DWORD
+| TRUE (Standard)/FALSE – Kontexte teilen sich ihre Credential-Handles (<<cred-cache>>)
+
+| `pCredentialCache`
+| POINTER
+| `TLS_CredentialCache` der TLS-Engine (im Besitz der Config, vom ersten `ApplyConfig` angelegt,
+  in `Done` zerstört)
 |===
 
 NOTE: `TLS_Context.ApplyConfig` überträgt `dAllowedProtocols`, `bVerifyServerName` und `bMutualAuth`
@@ -880,6 +898,47 @@ noch Freigabe; eine Anwendung kann also viele Configs anlegen.
   `LockRead` noch einen Setter derselben Config aufrufen, er würde auf sich selbst warten.
 * Eine Änderung gilt für die Verbindungen, deren `ApplyConfig` danach läuft. Bestehende
   Verbindungen behalten ihre Kopien und Referenzen.
+
+[[cred-cache]]
+=== Credential-Cache
+
+Kontexte, die dieselbe Config bekommen, teilen sich ihr SSPI-Credential-Handle (O20,
+`TLS_Connection_Config` C.2.4, `TLS_SChannelContext` C.2.14). Vorher rief jede Verbindung
+`AcquireCredentialsHandle` auf (ein Server bei jedem ClientHello, mit Zugriff auf den privaten
+Schlüssel).
+
+* *Engine-neutral:* Die Config hält nur `pCredentialCache`, ein Objekt, das von der abstrakten
+  Klasse `TLS_CredentialCache` (Methode `Flush`) abgeleitet ist, und zerstört es in `Done`. Die
+  SChannel-Engine legt dort einen `TLS_SChannelCredCache` ab (`TLS_SChannelCredCache.inc`,
+  eingebunden von `TLS_SChannelContext.inc`).
+* *Anlegen:* Das erste `TLS_SChannelContext.ApplyConfig` legt das Objekt an und veröffentlicht es
+  mit `lock cmpxchg`, weil `ApplyConfig` die Config-Sperre nur geteilt hält; der Verlierer eines
+  Wettlaufs zerstört sein eigenes Objekt. Der Kontext merkt sich den Zeiger (`pCredCache`); mit
+  `bCredentialCache == FALSE` bekommt er keinen und erzeugt wie bisher ein eigenes Handle.
+* *Schlüssel eines Eintrags:* alles, was in das `SCHANNEL_CRED` eingeht: Verwendung
+  (eingehend/ausgehend), SHA-1-Thumbprint des Zertifikats (`CERT_HASH_PROP_ID`), Protokolle,
+  Flags, Session-Lebensdauer, minimale und maximale Cipher-Stärke und die Cipher-Suites. Ein
+  Kontext mit eigenen Werten (direkt am Kontext gesetzt) bekommt einen eigenen Eintrag, nie einen
+  falschen.
+* *Benutzung:* `AcquireCredentials` nimmt einen Eintrag (`Acquire`, Zähler + 1) und kopiert sein
+  Handle nach `hCredential`; `ReleaseCredentials` (in `Done` und vor neuen Credentials) gibt ihn
+  zurück (`Release`) und ruft für ein geteiltes Handle nie `FreeCredentialsHandle` auf. Bei einem
+  Fehltreffer läuft `AcquireCredentialsHandle` unter der Sperre des Caches: Parallele Handshakes
+  für dasselbe Zertifikat warten auf einen Aufruf.
+* *Aufräumen:* Jedes `Acquire` entfernt die unbenutzten Einträge, deren Zertifikat abgelaufen ist;
+  `Release` gibt einen Eintrag frei, wenn sein Zähler auf 0 fällt und sein Zertifikat abgelaufen
+  oder der Eintrag abgehängt ist. Welches Zertifikat ein Handshake benutzt, entscheidet die
+  Zertifikatsauswahl des Providers; ein erneuertes Zertifikat bekommt einen eigenen Eintrag.
+* *Flush:* Die Setter von Werten, die in die Credentials eingehen (`SetAllowedProtocols`,
+  `SetCipherSuites`, `SetServerCertProvider`, `SetClientCertProvider`), und `SetCredentialCache`
+  rufen `FlushCredentialCache` unter der exklusiven Config-Sperre auf (Sperrreihenfolge: erst
+  Config, dann Cache). Unbenutzte Einträge werden sofort freigegeben, benutzte abgehängt und von
+  ihrem letzten `Release` freigegeben.
+* Ein Kontext, der die Config kurz vor einem Setter gelesen hat, kann nach dem Flush noch einen
+  Eintrag mit den alten Werten anlegen. Das bleibt korrekt (der Schlüssel enthält die Werte); der
+  Eintrag wird mit dem nächsten Flush oder mit der Config freigegeben.
+* SChannel kann ein Credential-Handle in mehreren Sicherheitskontexten gleichzeitig benutzen; IIS
+  und .NET `SslStream` teilen Handles auf dieselbe Weise.
 
 === OnConfigureTLS Event
 
@@ -944,7 +1003,9 @@ AcceptEx Completion → OnAccepted
   Client-Credentials werden bei `SEC_I_INCOMPLETE_CREDENTIALS` neu erzeugt. Sie müssen *alle*
   Connections überleben, die sie verwendet haben. Daher die Config zusammen mit ihnen erst in
   `Protocol.Done` zerstören. Das gilt auch für ein Objekt, das ein Setter später ersetzt hat.
-* Die Config selbst muss leben, solange noch Verbindungen aufgebaut werden (`ApplyConfig`).
+* Die Config selbst muss jeden TLS-Kontext überleben, der sie in `ApplyConfig` bekommen hat: Der
+  Kontext gibt seine Credentials in `Done` an den Credential-Cache der Config zurück (vor O20
+  musste die Config nur leben, solange Verbindungen aufgebaut wurden).
 
 == Server-seitiges SNI (Multi-vhost) – Implementiert
 

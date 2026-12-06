@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 
 Nennenswerte Änderungen an NetCom und der TLS-Schicht, neueste oben. Jeder Eintrag gliedert sich
 in Hinzugefügt, Geändert, Behoben und Entfernt. Die Versionen der einzelnen Objekte stehen in den
@@ -30,6 +30,15 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   Cache), `TLS_CertProvider.ClearCertCache`, die Konstante `TLS_CERT_CACHE_TIME_DEFAULT` (600) und
   `TLS_CertProvider.SearchStore` (die Store-Suche ohne Cache, bisher der Rumpf von `FindCert`).
   `TLS_CertProvider.inc` C.2.2 (O20).
+* Credential-Cache: `TLS_Connection_Config.SetCredentialCache` (TRUE = Standard, FALSE = wie
+  bisher ein Credential-Handle pro Verbindung), `GetCredentialCache` und `FlushCredentialCache`;
+  die abstrakte Klasse `TLS_CredentialCache` (Methode `Flush`) für den Cache einer TLS-Engine, im
+  Besitz der Config (Feld `pCredentialCache`); ihre SChannel-Implementierung
+  `TLS_SChannelCredCache`. Die neue Datei `TLS_SChannelCredCache.inc` wird von
+  `TLS_SChannelContext.inc` eingebunden und in dessen Bibliothek übersetzt, Anwendungen laden
+  nichts zusätzlich. Neue Objekt-IDs `TLS_CredentialCacheID` und `TLS_SChannelCredCacheID`.
+  `TLS_Connection_Config.inc` C.2.4, `TLS_SChannelContext.inc` C.2.14,
+  `TLS_SChannelCredCache.inc` C.1.0 (O20).
 
 === Geändert
 
@@ -93,7 +102,32 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
   nach der Cache-Zeit verwendet; „kein Zertifikat“ wird nicht gecacht; die Setter leeren den
   Cache. Beide Standard-Provider verwenden `FindCert`, ein Server durchsucht also nicht mehr bei
   jedem ClientHello den Store und öffnet private Schlüssel. `TLS_CertProvider.inc` C.2.2 (O20,
-  Teil 2: Cache der Zertifikatsauswahl; der Credential-Cache folgt).
+  Teil 2, Ebene 1: Cache der Zertifikatsauswahl).
+* TLS-Kontexte, die dieselbe `TLS_Connection_Config` bekommen, teilen sich das
+  SSPI-Credential-Handle: ein `AcquireCredentialsHandle` pro Zertifikat und Parametersatz statt
+  einem pro Verbindung (Server: pro ClientHello, mit Zugriff auf den privaten Schlüssel; Client:
+  pro Verbindung und noch einmal für ein Client-Zertifikat). Der Schlüssel enthält alles, was in
+  das `SCHANNEL_CRED` eingeht (Verwendung, Thumbprint des Zertifikats, Protokolle, Flags,
+  Session-Lebensdauer, Cipher-Stärken, Cipher-Suites); ein Kontext mit eigenen Werten bekommt also
+  ein eigenes Handle. Die Setter von Werten, die in die Credentials eingehen
+  (`SetAllowedProtocols`, `SetCipherSuites`, `SetServerCertProvider`, `SetClientCertProvider`),
+  und `SetCredentialCache` leeren den Cache; ein noch benutztes Handle gibt seine letzte
+  Verbindung frei. Das Handle eines abgelaufenen Zertifikats wird freigegeben, sobald es keine
+  Verbindung mehr benutzt; ein erneuertes Zertifikat bekommt ein eigenes Handle. Vertrag: Die
+  Config muss jetzt jeden TLS-Kontext überleben, der sie in `ApplyConfig` bekommen hat (der
+  Kontext gibt seine Credentials in `Done` an den Cache der Config zurück); bisher musste sie nur
+  leben, solange Verbindungen aufgebaut wurden. Ohne Config oder mit `SetCredentialCache, FALSE`
+  ändert sich nichts. Testprogramm in 64A/64W/32A/32W (je 63 Prüfungen): Teilen, Schlüssel,
+  Ablauf, Erneuerung, Setter, abgeschalteter Cache, 8 Threads x 5000 Kontexte mit einem Handle
+  (etwa 16 ms; ohne Cache brauchen 8 x 25 Kontexte etwa 60 ms). `TLS_Connection_Config.inc`
+  C.2.4, `TLS_SChannelContext.inc` C.2.14 (O20).
+* Nebeneffekt des geteilten Handles: Ein Server nimmt TLS-1.2-Sessions früherer Verbindungen
+  wieder auf (Session-ID, SChannel-Standardlebensdauer). Mit einem Handle pro Verbindung tat
+  SChannel das nicht (gemessen: `openssl s_client -reconnect` vorher 6 volle Handshakes, jetzt 1
+  voller und 5 wieder aufgenommene). Die Zertifikatsprüfung läuft auch bei wieder aufgenommenen
+  Handshakes: Mit gegenseitiger Authentifizierung prüft der Server das Client-Zertifikat der
+  Session erneut, eine wieder aufgenommene Session ohne Client-Zertifikat wird abgelehnt. Der
+  Client lässt Session Resumption aus (`dwSessionLifespan = 1`).
 
 === Behoben
 

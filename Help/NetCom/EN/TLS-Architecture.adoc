@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-based Receive
 :author: ObjAsm
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 
 == Overview
 
@@ -592,6 +592,13 @@ connection stayed open with a broken record stream.
 session cache. Without it SChannel may attempt session resumption and send encrypted data that
 the fresh security context cannot decrypt (`SEC_E_INVALID_TOKEN`).
 
+On the server side the `SCHANNEL_CRED` sets no lifespan (0 = SChannel default). Since the
+contexts share the credential handle (<<cred-cache>>, O20), SChannel resumes TLS 1.2 sessions of
+earlier connections (session ID); with one handle per connection it did not. `ValidatePeer` runs
+on a resumed handshake as on a full one: with `bMutualAuth` the server validates the client
+certificate of the session again, a session without a client certificate is rejected (tested
+with `openssl s_client -tls1_2 -reconnect`, with and without a client certificate).
+
 == SNI (Server Name Indication)
 
 The host name is set via `TLS_Connection_Config.SetTargetName`. The method accepts a string in
@@ -757,7 +764,8 @@ Then `NetCom` and the other TLS objects:
 * `TLS_CertProvider` → common base class of the cert providers (search criteria + store lookup)
 * `TLS_ClientCertProvider` → client certificate provider base class (inherits from TLS_CertProvider)
 * `TLS_ServerCertProvider` → server certificate provider base class (inherits from TLS_CertProvider)
-* `TLS_SChannelContext` → SChannel/SSPI implementation (after `TLS_Connection_Config` and `NetCom`)
+* `TLS_SChannelContext` → SChannel/SSPI implementation (after `TLS_Connection_Config` and `NetCom`),
+  including its credential cache `TLS_SChannelCredCache` (`TLS_SChannelCredCache.inc`)
 
 This applies to `MakeObjects` (source) as well as to `LoadObjects` (precompiled libraries). If
 `TLS_Context` is loaded after `NetCom`, the assembler stops with
@@ -846,6 +854,15 @@ configuration.
 | `bMutualAuth`
 | DWORD
 | TRUE/FALSE – request and require a client certificate (server)
+
+| `bCredentialCache`
+| DWORD
+| TRUE (default)/FALSE – contexts share their credential handles (<<cred-cache>>)
+
+| `pCredentialCache`
+| POINTER
+| `TLS_CredentialCache` of the TLS engine (owned, created by the first `ApplyConfig`, destroyed
+  in `Done`)
 |===
 
 NOTE: `TLS_Context.ApplyConfig` always transfers `dAllowedProtocols`, `bVerifyServerName` and
@@ -874,6 +891,45 @@ handle nor a release, so an application can create many configs.
   neither `LockRead` nor a setter of the same config, it would wait for itself.
 * A change applies to the connections whose `ApplyConfig` runs afterwards. Existing connections
   keep their copies and references.
+
+[[cred-cache]]
+=== Credential Cache
+
+Contexts that get the same config share their SSPI credential handle (O20,
+`TLS_Connection_Config` C.2.4, `TLS_SChannelContext` C.2.14). Before, every connection called
+`AcquireCredentialsHandle` (a server on every ClientHello, with access to the private key).
+
+* *Engine neutral:* the config only holds `pCredentialCache`, an object derived from the abstract
+  `TLS_CredentialCache` (method `Flush`), and destroys it in `Done`. The SChannel engine stores a
+  `TLS_SChannelCredCache` there (`TLS_SChannelCredCache.inc`, included by
+  `TLS_SChannelContext.inc`).
+* *Creation:* the first `TLS_SChannelContext.ApplyConfig` creates the object and publishes it with
+  `lock cmpxchg`, because `ApplyConfig` holds the config lock only shared; the loser of a race
+  destroys its own object. The context keeps the pointer (`pCredCache`); with
+  `bCredentialCache == FALSE` it gets none and acquires its own handle as before.
+* *Key of an entry:* everything that goes into the `SCHANNEL_CRED`: usage (inbound/outbound),
+  SHA-1 thumbprint of the certificate (`CERT_HASH_PROP_ID`), protocols, flags, session lifespan,
+  minimum and maximum cipher strength and the cipher suites. A context with its own values (set
+  directly on the context) gets its own entry, never a wrong one.
+* *Use:* `AcquireCredentials` takes an entry (`Acquire`, counter + 1) and copies its handle into
+  `hCredential`; `ReleaseCredentials` (in `Done` and before new credentials) returns it
+  (`Release`) and never calls `FreeCredentialsHandle` for a shared handle. On a miss
+  `AcquireCredentialsHandle` runs under the lock of the cache: parallel handshakes for the same
+  certificate wait for one call.
+* *Clean-up:* every `Acquire` removes the unused entries whose certificate has expired; `Release`
+  frees an entry when its counter drops to 0 and its certificate has expired or the entry was
+  detached. Which certificate a handshake uses is decided by the certificate selection of the
+  provider; a renewed certificate gets its own entry.
+* *Flush:* the setters of values that go into the credentials (`SetAllowedProtocols`,
+  `SetCipherSuites`, `SetServerCertProvider`, `SetClientCertProvider`) and `SetCredentialCache`
+  call `FlushCredentialCache` under the exclusive config lock (lock order: config, then cache).
+  Unused entries are freed at once, entries in use are detached and freed by their last
+  `Release`.
+* A context that read the config just before a setter may still insert an entry with the old
+  values after the flush. This stays correct (the key contains the values); the entry is freed by
+  the next flush or with the config.
+* SChannel can use one credential handle in several security contexts at the same time; IIS and
+  .NET `SslStream` share handles the same way.
 
 === OnConfigureTLS Event
 
@@ -940,7 +996,9 @@ AcceptEx completion → OnAccepted
   credentials are recreated on `SEC_I_INCOMPLETE_CREDENTIALS`. They must outlive *all*
   connections that used them. Therefore destroy the config together with them only in
   `Protocol.Done`. This also applies to an object that a setter replaced later.
-* The config itself must live as long as connections are still set up (`ApplyConfig`).
+* The config itself must outlive every TLS context that received it in `ApplyConfig`: the context
+  returns its credentials to the credential cache of the config in `Done` (before O20 the config
+  only had to live while connections were set up).
 
 == Server-side SNI (Multi-vhost) – Implemented
 

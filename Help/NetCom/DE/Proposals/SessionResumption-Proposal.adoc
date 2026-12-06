@@ -1,6 +1,6 @@
 = TLS Session Resumption / Session Tickets — Designvorschlag
 :author: ObjAsm
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 :toc:
 
 == Status
@@ -10,9 +10,14 @@ Client-seitig einfach umsetzbar. Server-seitig erfordert Architekturänderung
 (Credential-Handle-Sharing).
 
 NOTE: Der Credential-Cache (Server und Client) ist in `CredentialCache-Proposal.adoc` entworfen
-(O20, am 2026-12-04 abgestimmt). Er ersetzt den Abschnitt „Empfohlene Implementierung:
-TLS_Credential Objekt + HashMap-Ableitung“ weiter unten; dieser Vorschlag behält die Session
-Resumption selbst.
+(O20, am 2026-12-04 abgestimmt, am 2026-12-06 umgesetzt). Er ersetzt den Abschnitt „Empfohlene
+Implementierung: TLS_Credential Objekt + HashMap-Ableitung“ weiter unten; dieser Vorschlag behält
+die Session Resumption selbst. Seit dem Credential-Cache nimmt ein Server TLS-1.2-Sessions wieder
+auf (Session-ID, SChannel-Standardlebensdauer); der Client behält `dwSessionLifespan = 1`.
+Gemessen unter Windows 10 mit `openssl s_client -tls1_2 -reconnect`: mit einem Handle pro
+Verbindung 6 volle Handshakes, mit dem geteilten Handle 1 voller und 5 wieder aufgenommene.
+Server-seitig nimmt SChannel eine Session also nur mit dem Credential-Handle wieder auf, das sie
+erzeugt hat, anders als die Aussage „prozess-global“ im Abschnitt „Verhalten“.
 
 == Aktueller Stand
 

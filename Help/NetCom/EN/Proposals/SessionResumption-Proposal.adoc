@@ -1,6 +1,6 @@
 = TLS Session Resumption / Session Tickets — Design Proposal
 :author: ObjAsm
-:revdate: 2026-12-04
+:revdate: 2026-12-06
 :toc:
 
 == Status
@@ -10,8 +10,14 @@ Easy to implement on the client side. On the server side it requires an architec
 (credential handle sharing).
 
 NOTE: The credential cache (server and client) is designed in `CredentialCache-Proposal.adoc`
-(O20, agreed on 2026-12-04). It replaces the section "Recommended implementation: TLS_Credential
-object + HashMap derivation" below; this proposal keeps the session resumption itself.
+(O20, agreed on 2026-12-04, implemented on 2026-12-06). It replaces the section "Recommended
+implementation: TLS_Credential object + HashMap derivation" below; this proposal keeps the
+session resumption itself. Since the credential cache a server resumes TLS 1.2 sessions (session
+ID, SChannel default lifespan); the client keeps `dwSessionLifespan = 1`. Measured on Windows 10
+with `openssl s_client -tls1_2 -reconnect`: with one handle per connection 6 full handshakes, with
+the shared handle 1 full and 5 resumed. On the server side SChannel thus resumes a session only
+with the credential handle that created it, unlike the statement "process global" in the section
+"Behaviour".
 
 == Current state
 

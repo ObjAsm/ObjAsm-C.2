@@ -2,7 +2,7 @@
 :toc:
 :toclevels: 3
 :sectnums:
-:revdate: 2026-12-03
+:revdate: 2026-12-06
 
 == Überblick
 
@@ -435,6 +435,13 @@ mehr verwendet. Target-Name und Cipher-Suites gibt die Config nicht über Getter
 Code liest sie zwischen `LockRead` und `UnlockRead` (siehe `TLS-Architecture.adoc`, Abschnitt
 „Thread-Sicherheit“).
 
+Kontexte, die dieselbe Config bekommen, teilen sich ihre SSPI-Credentials (Credential-Cache,
+standardmäßig an): ein `AcquireCredentialsHandle` pro Zertifikat und Parametersatz statt einem
+pro Verbindung. `SetCredentialCache, FALSE` schaltet den Cache ab (ein Handle pro Verbindung);
+`GetCredentialCache` liefert die Einstellung. Die Config besitzt den Cache und gibt ihn in `Done`
+frei; die Config muss daher jede Verbindung überleben, die sie bekommen hat (siehe
+`TLS-Architecture.adoc`, Abschnitt „Credential-Cache“).
+
 === Zertifikatsprüfung
 
 Die Prüfung ist *fail closed*: Die Session wird nur nutzbar, wenn das Peer-Zertifikat
@@ -594,7 +601,10 @@ Zertifikat mit dem spätesten Ablaufdatum (`NotAfter`), z.B. das erneuerte neben
 `FindCert` behält seine Auswahl standardmäßig 10 Minuten, aber nie über das `NotAfter` des
 Zertifikats hinaus: In dieser Zeit durchsucht es den Store nicht erneut. Ein erneuertes Zertifikat
 wird daher spätestens nach der Cache-Zeit verwendet. `SetCertCacheTime, dSeconds` ändert die Zeit,
-0 schaltet den Cache ab; jeder Setter des Providers leert den Cache.
+0 schaltet den Cache ab; jeder Setter des Providers leert den Cache. Der Credential-Cache der
+Config folgt der Auswahl von selbst: Ein erneuertes Zertifikat bekommt ein eigenes
+Credential-Handle, das Handle des alten wird nach seinem `NotAfter` freigegeben, sobald es keine
+Verbindung mehr benutzt.
 
 * Der Thumbprint (`TLS_SEARCH_BY_THUMBPRINT`) bestimmt genau ein Zertifikat und ist die
   empfohlene Suche.
@@ -659,8 +669,9 @@ TLS-Verbindung, deren Peer nie auf close_notify antwortet, schließt der `NetCom
 | Kein Standard-Validator -> jeder Handshake endet mit `TLS_CERTIFICATE_INVALID`.
 
 | Geteilte `TLS_Connection_Config` zu früh zerstören
-| Der TLS-Context referenziert Validator und Provider weiterhin, und neue Verbindungen lesen die
-  Config in `ApplyConfig`.
+| Der TLS-Context referenziert Validator und Provider weiterhin, neue Verbindungen lesen die
+  Config in `ApplyConfig`, und jeder TLS-Context gibt beim Zerstören seine Credentials an den
+  Credential-Cache der Config zurück.
 
 | Erwarten, dass Daten bei TLS schon in `OnConnected` gesendet werden
 | Sie werden bis zum Abschluss des Handshakes (`OnHandshakeComplete`) zurückgehalten.
