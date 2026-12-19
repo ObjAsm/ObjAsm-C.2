@@ -1,8 +1,18 @@
 ; ==================================================================================================
 ; Title:      NetComProtocol.inc
 ; Author:     G. Friedrich
-; Version:    C.1.0
+; Version:    C.1.4
 ; Purpose:    ObjAsm support of NetComProtocol objects.
+; Notes:      Version C.1.4, November 2026
+;               - OnDisconnected: TLS_SHUTDOWN_FAILED and the half-close cases documented.
+;             Version C.1.3, November 2026
+;               - OnDisconnected / OnHandshakeFailed: TLS_TRUNCATED documented.
+;             Version C.1.2, November 2026
+;               - IsDataComplete?: which IOJobs of the receive chains hold valid data.
+;               - OnError: NULL arguments documented.
+;               - OnSendQueueLow: new (send queue drained after reaching the high-water mark).
+;             Version C.1.1, November 2026
+;               - Allocate: failure contract documented (fail closed for TLS).
 ;             Version C.1.0, October 2017
 ;               - Initial release.
 ; ==================================================================================================
@@ -37,6 +47,9 @@ endm
 ;             must be stored in pData member of NetComConnection.
 ; Arguments:  Arg1: -> NetComConnection.
 ; Return:     eax = Zero if succeeded, otherwise an error code.
+; Note:       On failure, Allocate must free everything it has allocated; Release is not called and
+;             the connection is discarded. A protocol that requires TLS must fail here if it cannot
+;             create the TLS context, otherwise the connection runs in plaintext.
 
 Method NetComProtocol.Allocate,, pConnection:$ObjPtr(NetComConnection)
   ANNOTATION use:pConnection
@@ -101,6 +114,10 @@ MethodEnd
 ;                   Positive INT32     - This many bytes are valid buffer information.
 ;                   Zero               - We need more data.
 ; Note:       Zero length packets are NOT passed from the connection to the protocol.
+;             Non-TLS: while IsDataComplete? and ProcessData run, the RcvIOJobChain holds only
+;             completed IOJobs (the next receive is queued afterwards). Code that scans the chain
+;             at any other time must skip IOJobs without IOF_JOB_COMPLETED.
+;             TLS: the decrypted data is in the PlaintextChain; the RcvIOJobChain holds ciphertext.
 
 Method NetComProtocol.IsDataComplete?,, pConnection:$ObjPtr(NetComConnection), pIOJob:PIOJOB
   ANNOTATION use:pConnection pIOJob
@@ -172,7 +189,14 @@ MethodEnd
 ; Purpose:    An established connection has been disconnected.
 ; Arguments:  Arg1: -> NetComConnection.
 ;             Arg2: Disconnect direction = SD_RECEIVE(0)/SD_SEND(1)/SD_BOTH(2)
-;             Arg3: Operation result.
+;             Arg3: Operation result: NO_ERROR, the error of a failed shutdown, or TLS_TRUNCATED:
+;                   the peer ended a TLS connection with a FIN but without close_notify. Data it
+;                   sent last can be missing. A protocol that frames messages by the end of the
+;                   connection must treat this as an error. Many peers skip close_notify, so it
+;                   is not necessarily an attack. This also applies after our own close_notify
+;                   (Disconnect): until the peer's close_notify, its data is still delivered.
+;                   TLS_SHUTDOWN_FAILED: our close_notify could not be sent, the connection was
+;                   shut down with a TCP FIN only.
 ; Return:     Nothing.
 
 Method NetComProtocol.OnDisconnected,, pConnection:$ObjPtr(NetComConnection), \
@@ -186,10 +210,11 @@ MethodEnd
 ; --------------------------------------------------------------------------------------------------
 ; Method:     NetComProtocol.OnError
 ; Purpose:    Error notification handler.
-; Arguments:  Arg1: -> NetComConnection.
-;             Arg2: -> IOJob.
+; Arguments:  Arg1: -> NetComConnection. NULL for listener errors (NetComEngine.StartListening).
+;             Arg2: -> IOJob, or NULL for errors without an IO operation (timeouts, TLS errors,
+;                   receive limit). The connection then handles the error itself.
 ;             Arg3: Error code.
-; Return:     eax = Command (PROT_CMD_NONE, PROT_CMD_DESTROY, ...)
+; Return:     eax = Command (PROT_CMD_NONE, PROT_CMD_DESTROY, ...), only used if Arg2 != NULL.
 
 Method NetComProtocol.OnError,, pConnection:$ObjPtr(NetComConnection), pIOJob:PIOJOB, dError:DWORD
   ANNOTATION use:pConnection dError
@@ -217,6 +242,20 @@ Method NetComProtocol.OnError,, pConnection:$ObjPtr(NetComConnection), pIOJob:PI
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
+; Method:     NetComProtocol.OnSendQueueLow
+; Purpose:    The send queue of a connection has drained to its low-water mark (dSndLowWtrMrk)
+;             after it had reached the high-water mark (dSndHighWtrMrk). Called once per cycle by
+;             a worker with the connection CritSect held. Typical use: resume a source that was
+;             paused while this connection could not send fast enough (proxy backpressure).
+; Arguments:  Arg1: -> NetComConnection.
+; Return:     Nothing.
+
+Method NetComProtocol.OnSendQueueLow,, pConnection:$ObjPtr(NetComConnection)
+  ANNOTATION use:pConnection
+  DbgSetWindowName
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
 ; Method:     NetComProtocol.OnTimeouted
 ; Purpose:    A connection timeout occurs.
 ; Arguments:  Arg1: -> NetComConnection.
@@ -228,6 +267,48 @@ Method NetComProtocol.OnTimeouted,, pConnection:$ObjPtr(NetComConnection)
 
 ;  DbgText "NetComProtocol.OnTimeouted", pDbgWndNameW
   mov eax, PROT_CMD_DISCONNECT
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     NetComProtocol.OnHandshakeComplete
+; Purpose:    TLS handshake completed successfully. Override in derived classes to handle the event.
+; Arguments:  Arg1: -> NetComConnection.
+; Return:     Nothing.
+
+Method NetComProtocol.OnHandshakeComplete,, pConnection:$ObjPtr(NetComConnection)
+  ANNOTATION use:pConnection
+  DbgSetWindowName
+
+;  DbgText "NetComProtocol.OnHandshakeComplete", pDbgWndNameW
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     NetComProtocol.OnHandshakeFailed
+; Purpose:    TLS handshake failed. Override in derived classes to handle the event.
+; Arguments:  Arg1: -> NetComConnection.
+;             Arg2: Error code: SECURITY_STATUS of the failed SSPI call or a TLS_xxx code, e.g.
+;                   TLS_HANDSHAKE_TIMEOUT, or TLS_TRUNCATED when the peer closed the connection
+;                   during the handshake (FIN).
+; Return:     Nothing.
+
+Method NetComProtocol.OnHandshakeFailed,, pConnection:$ObjPtr(NetComConnection), dError:DWORD
+  ANNOTATION use:pConnection dError
+  DbgSetWindowName
+
+;  DbgText "NetComProtocol.OnHandshakeFailed", pDbgWndNameW
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     NetComProtocol.OnConfigureTLS
+; Purpose:    Called synchronously before the TLS handshake starts (both client and server side).
+;             Override in derived classes to return a TLS_Connection_Config object that will be
+;             applied to the connection's TLS_Context before StartClientHandshake/StartServerHandshake.
+; Arguments:  Arg1: -> NetComConnection.
+; Return:     xax -> TLS_Connection_Config or NULL (NULL = use current TLS_Context defaults).
+
+Method NetComProtocol.OnConfigureTLS,, pConnection:$ObjPtr(NetComConnection)
+  ANNOTATION use:pConnection
+  xor eax, eax                                         ;NULL = no explicit config
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

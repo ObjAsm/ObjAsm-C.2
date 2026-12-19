@@ -96,6 +96,8 @@ Method NetComStressServer.Init, uses xsi
   invoke ShowWindow, [xsi].hWnd, SW_SHOWNORMAL          ;Show the window
   invoke UpdateWindow, [xsi].hWnd                       ;Force window update
 
+  ;Server connections are supervised (inactivity + TLS handshake timeout), same as the client
+  mov $ObjTmpl(NetComSupervisor).dInactivityTimeout, 60*10000000  ;60 seconds
   OCall [xsi].Server::NetComEngine.Init, xsi, offset $ObjTmpl(NetComSupervisor), \
                                          50, 1000, MSS_ETHERNET_IPVX  ;Initialize network engine
   .if eax == 0

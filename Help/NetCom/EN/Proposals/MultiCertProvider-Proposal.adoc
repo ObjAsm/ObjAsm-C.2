@@ -1,0 +1,145 @@
+= TLS_MultiCertProvider — Design Proposal
+:author: ObjAsm
+:revdate: 2026-12-04
+:toc:
+
+== Status
+
+Not implemented yet. Recorded as a design proposal for a future version.
+The SNI infrastructure (SslGetServerIdentity + GetServerCert with pSNI/dSNILen) is already
+implemented and tested. Since O20 (part 1), `GetServerCert` receives a checked lowercase copy of
+the SNI name with a terminating zero (or NULL), and `FindCert` selects among all matches
+(validity, EKU, private key, latest `NotAfter`). Since O20 part 2 (level 1, `TLS_CertProvider`
+C.2.2) `FindCert` caches its selection: one entry per provider object, cleared by every setter.
+The design below therefore uses one provider object per host name.
+
+NOTE: Since the CertProvider refactoring, `TLS_ServerCertProvider` inherits from the common base
+class `TLS_CertProvider`. A `TLS_MultiCertProvider` therefore inherits `SetSearchCriteria`,
+`SetStoreName`, `SetStoreScope` and the store lookup `FindCert`. For the lookup per host name it
+uses one `TLS_DefaultServerCertProvider` per CertMap entry, whose search criteria `AddCert` sets
+once, and calls its `FindCert`; its own search criteria select the default certificate. Every
+entry thus has its own selection cache. `SetSearchCriteria` + `FindCert` per handshake on one
+object would clear the cache every time, and the pair is not atomic when handshakes run in
+parallel. Nobody calls `CertOpenStore`/`CertFindCertificateInStore` directly. This reduces the
+implementation effort compared to the original draft.
+
+== Motivation
+
+`TLS_DefaultServerCertProvider` ignores the SNI host name and always returns the same
+certificate. Servers that serve several domains with different certificates (multi-vhost) need a
+provider that selects the matching certificate by SNI.
+
+== Proposed design
+
+=== Class structure
+
+----
+TLS_CertProvider (common base: search criteria + store lookup FindCert)
+  └── TLS_ServerCertProvider (abstract: GetServerCert with SNI)
+        ├── TLS_DefaultServerCertProvider (single certificate, ignores SNI)
+        └── TLS_MultiCertProvider (NEW: several certificates, selected by SNI)
+----
+
+=== Object definition
+
+[source,asm]
+----
+Object TLS_MultiCertProvider, TLS_MultiCertProviderID, TLS_ServerCertProvider
+  RedefineMethod    Init,               POINTER
+  RedefineMethod    Done
+  RedefineMethod    GetServerCert,      POINTER, DWORD   ; pSNIHostname, dSNILen
+
+  VirtualMethod     AddCert,            POINTER, POINTER ; pHostname (ANSI ZTC), pSearchValue
+  VirtualMethod     SetDefaultCert,     POINTER          ; pSearchValue (fallback, own criteria)
+  ; SetSearchCriteria, SetStoreName, SetStoreScope, FindCert and pStoreName: inherited from
+  ; TLS_CertProvider (do not define them again)
+
+  Embed CertMap,    SortedDataCollection                 ; sorted map: host name → provider
+ObjectEnd
+----
+
+=== CertMap entries
+
+[source,asm]
+----
+CERT_MAP_ENTRY struct
+  pHostname       POINTER   ?       ; heap-copied ANSI host name (owned, ZTC)
+  dHostnameLen    DWORD     ?       ; length without ZTC
+  pProvider       POINTER   ?       ; TLS_DefaultServerCertProvider with the search criteria
+                                    ; of this entry (owned, own selection cache)
+CERT_MAP_ENTRY ends
+----
+
+=== GetServerCert logic
+
+----
+GetServerCert(pSNI, dSNILen):
+  if pSNI == NULL (no or invalid SNI):
+    → default certificate: own FindCert (search criteria from SetDefaultCert)
+  else:
+    → iterate the CertMap, compare the host name (pSNI is lowercase and null-terminated)
+    → match found → FindCert of the entry's provider
+    → no match → default certificate (own FindCert)
+
+  → FindCert: store lookup and selection by validity, EKU, private key and latest NotAfter,
+    cached per provider object (O20)
+  → Return CERT_CONTEXT or NULL
+----
+
+=== Example
+
+[source,asm]
+----
+; In Protocol.Init:
+New TLS_MultiCertProvider
+.if xax != NULL
+  mov [xsi].pMultiProvider, xax
+  OCall xax::TLS_MultiCertProvider.Init, xsi
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.AddCert, \
+        $OfsCStr("www.domain-a.de"), $OfsCStr("Domain A Certificate")
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.AddCert, \
+        $OfsCStr("www.domain-b.de"), $OfsCStr("Domain B Certificate")
+  OCall [xsi].pMultiProvider::TLS_MultiCertProvider.SetDefaultCert, \
+        $OfsCStr("Default Server Certificate")
+.endif
+
+; In the config:
+OCall pConfig::TLS_Connection_Config.SetServerCertProvider, [xsi].pMultiProvider
+----
+
+== Open design questions
+
+=== A) Host name comparison: exact or wildcard?
+
+* *Exact*: only `www.domain-a.de` matches `www.domain-a.de`
+* *Wildcard*: `*.domain-a.de` matches `foo.domain-a.de`, `bar.domain-a.de`
+
+Recommendation: implement exact matching first, wildcards as a later extension.
+
+=== B) Store: one for all or one per entry?
+
+* *One for all*: all certificates in the same store (e.g. "MY")
+* *Per entry*: every CertMap entry references its own store
+
+Recommendation: one for all (like TLS_DefaultServerCertProvider).
+
+=== C) Caching: load in advance or on every handshake?
+
+* *No cache*: open the store → look up the certificate → close (on every handshake)
+* *Cache*: load the certificates once, keep them in memory, refresh when needed
+
+Decided by O20 (part 2, level 1): every provider object caches its selection in `FindCert`
+(10 minutes by default, never beyond `NotAfter`); with one provider per entry every host name has
+its own cache entry. The credential cache (level 2, `CredentialCache-Proposal.adoc`) keeps the
+credentials per certificate.
+
+== Dependencies
+
+* Requires: `SortedDataCollection` (already available)
+* Comparison: `StrCompA` is enough if the host names of the CertMap are stored in lowercase
+  (the SNI copy is lowercase)
+* SNI infrastructure: already implemented (GetServerCert receives pSNI/dSNILen)
+* The SNI name comes from the client (untrusted). The TLS layer checks it and passes a copy that
+  is valid only during the call: do not store it, only compare it.
+* `FindCert` selects among all matches for every entry. The subject search remains a substring
+  match: thumbprints are unique and therefore the preferred search values.

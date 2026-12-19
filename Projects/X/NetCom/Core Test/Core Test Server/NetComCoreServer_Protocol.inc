@@ -10,9 +10,12 @@ SRVPROTDATA struc
   pNextIOData   POINTER   ?
 SRVPROTDATA ends
 
+DEFAULT_SERVER_LISTENING_PORT equ $htons(25773)          ; Port used by the Core Test client
+
 Object NetComCoreServerProtocol,, NetComProtocol
+  RedefineVariable ListeningAddr,     {AF_INETX, DEFAULT_SERVER_LISTENING_PORT}
   RedefineMethod  Allocate,           $ObjPtr(NetComConnection)
-  RedefineMethod  IsDataComplete?,    $ObjPtr(NetComConnection)
+  RedefineMethod  IsDataComplete?,    $ObjPtr(NetComConnection), PIOJOB
   RedefineMethod  OnAccepted,         $ObjPtr(NetComConnection)
   RedefineMethod  OnDisconnected,     $ObjPtr(NetComConnection), DWORD, DWORD
   RedefineMethod  ProcessData,        $ObjPtr(NetComConnection), DWORD
@@ -56,34 +59,33 @@ MethodEnd
 ;             derived class examines the received data looking to find a valid delimiter and doing
 ;             protocol enforcement.
 ; Arguments:  Arg1: -> NetComConnection.
+;             Arg2: -> IOJOB (not used, the whole RcvIOJobChain is scanned).
 ; Return:     eax = ERROR_BADPROTOCOL  - The buffer content is not following our protocol.
 ;                   ERROR_USERQUIT     - The user sent a quit message.
 ;                   Positive INT32     - Complete packet length.
 ;                   Zero               - More data needed.
 ; Note:       Search the last ZTC character in all received buffers.
 
-Method NetComCoreServerProtocol.IsDataComplete?, uses xbx xdi xsi, pConnection:$ObjPtr(NetComConnection)
+Method NetComCoreServerProtocol.IsDataComplete?, uses xbx xdi, pConnection:$ObjPtr(NetComConnection), \
+                                                     pIOJob:PIOJOB
   local pRcvIOChain:POINTER
 
 ;  DbgHex pConnection, "NetComCoreServerProtocol.IsDataComplete?", "&PROTOCOL_WND_NAME"
-  ;Compute the first IODATA we want to analyse
+  ;The returned count is taken from the start of the RcvIOJobChain (ProcessData returns it and
+  ;the connection releases that many BYTEs), so the scan always starts at the first IOJob.
   mov xdx, pConnection
-  mov xsi, [xdx].$Obj(NetComConnection).pData
-  mov xax, [xsi].SRVPROTDATA.pNextIOData
   lea xcx, [xdx].$Obj(NetComConnection).RcvIOJobChain
   mov pRcvIOChain, xcx
-
-  .if xax == NULL || xcx == [xax].SDLL_ITEM.pPrevItem
-    mov xbx, [xcx].SDLL_SENTINEL.pFirstItem           ;First item in linked list
-  .else
-    mov xbx, [xax].SDLL_ITEM.pPrevItem
-  .endif
+  mov xbx, [xcx].SDLL_SENTINEL.pFirstItem               ;First item in linked list
 
   ;We will scan for a ZTC character
   xor edx, edx
   xor eax, eax
   .while (xbx != pRcvIOChain)
     ;Stop on first non ready buffer
+    .ifBitClr [xbx - IOJOB_HEADER_SIZE].IOJOB.wFlags, IOF_JOB_COMPLETED
+      .break
+    .endif
     mov xdi, [xbx - IOJOB_HEADER_SIZE].IOJOB.WSABuf.buf
     xor ecx, ecx
     .while ecx < [xbx - IOJOB_HEADER_SIZE].IOJOB.dBytesConsumed
@@ -96,7 +98,6 @@ Method NetComCoreServerProtocol.IsDataComplete?, uses xbx xdi xsi, pConnection:$
     .endw
     mov xbx, [xbx].SDLL_ITEM.pNextItem
   .endw
-  mov [xsi].SRVPROTDATA.pNextIOData, xbx
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------

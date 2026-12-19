@@ -1,0 +1,194 @@
+= NetCom Thread-Safe UI Callbacks — Design Proposal
+:toc:
+:sectnums:
+:revdate: 2026-07-24
+
+== Problem
+
+Protocol callbacks are called from IOCP worker threads. Client applications that have to update
+UI elements (buttons, status displays, etc.) cannot do that directly — UI controls may only be
+accessed from the UI thread.
+
+Today every application has to call `PostMessage` in its protocol callbacks on its own. That is
+error prone and redundant.
+
+== Proposed solution: framework-side PostMessage for life cycle events
+
+=== Concept
+
+The NetComProtocol object gets two optional fields:
+
+[source,asm]
+----
+; In NetComProtocol (object definition):
+DefineVariable  hNotifyWnd,     HWND,   NULL           ;Optional: window for UI notifications
+DefineVariable  dNotifyBaseMsg, DWORD,  WM_APP + 100   ;Base message ID
+----
+
+If `hNotifyWnd != NULL`, the framework automatically posts a Windows message to this window after
+each life cycle callback. The protocol callback in the worker thread is still called as usual
+(for the business logic).
+
+=== Notification constants
+
+[source,asm]
+----
+CYCNP_CONNECTED          equ  0
+CYCNP_DISCONNECTED       equ  1
+CYCNP_CLOSED             equ  2
+CYCNP_HANDSHAKE_COMPLETE equ  3
+CYCNP_HANDSHAKE_FAILED   equ  4
+CYCNP_ERROR              equ  5
+----
+
+=== Message format
+
+[source]
+----
+Message:  dNotifyBaseMsg + CYCNP_xxx
+wParam:   pConnection (pointer to the affected connection, only usable together with the ID,
+          see limitations)
+lParam:   event specific (e.g. error code for CYCNP_ERROR)
+----
+
+=== Framework change in WorkerJob
+
+After each life cycle callback the framework checks whether a notification has to be posted:
+
+[source,asm]
+----
+; Example after OnDisconnected in the COMPLETION_KEY_DISCONNECTED handler:
+OCall [xdi].$Obj(NetComConnection).pProtocol::NetComProtocol.OnDisconnected, ...
+mov xsi, pEngine
+
+; === Framework UI notification (opt-in) ===
+mov xax, [xdi].$Obj(NetComConnection).pProtocol
+.if [xax].$Obj(NetComProtocol).hNotifyWnd != NULL
+  mov ecx, [xax].$Obj(NetComProtocol).dNotifyBaseMsg
+  add ecx, CYCNP_DISCONNECTED
+  invoke PostMessage, [xax].$Obj(NetComProtocol).hNotifyWnd, ecx, xdi, 0
+.endif
+----
+
+=== Affected places in WorkerJob
+
+[cols="1,2"]
+|===
+| Event | Place
+
+| CYCNP_CONNECTED
+| After `OCall Protocol.OnConnected` in `OnConnected`
+
+| CYCNP_DISCONNECTED
+| After `OCall Protocol.OnDisconnected` in the COMPLETION_KEY_DISCONNECTED handler
+
+| CYCNP_CLOSED
+| After `OCall Protocol.OnClosed` in the COMPLETION_KEY_CLOSED handler
+
+| CYCNP_HANDSHAKE_COMPLETE
+| After `OCall Protocol.OnHandshakeComplete` in `ProcessHandshakeData`
+
+| CYCNP_HANDSHAKE_FAILED
+| After `OCall Protocol.OnHandshakeFailed` in `ProcessHandshakeData`
+
+| CYCNP_ERROR
+| After `OCall Protocol.OnError` in `OnError` (lParam = dError)
+|===
+
+=== Use by the application
+
+==== Setup (once)
+
+[source,asm]
+----
+; In App.Init, after the protocol initialisation:
+m2m $ObjTmpl(MyProtocol).hNotifyWnd, [xsi].hWnd, xax
+; dNotifyBaseMsg keeps its default (WM_APP + 100) or is adjusted
+----
+
+==== Message handler in the main window
+
+[source,asm]
+----
+VirtualEvent  OnNetComNotify, WM_APP + 100   ;CYCNP_CONNECTED
+VirtualEvent  OnNetComNotify, WM_APP + 101   ;CYCNP_DISCONNECTED
+VirtualEvent  OnNetComNotify, WM_APP + 102   ;CYCNP_CLOSED
+; ...
+
+Method MyApp.OnNetComNotify, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  ; wParam = pConnection: only compare it as an identifier, do NOT dereference it (see limitations)
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, TRUE
+  xor eax, eax
+MethodEnd
+----
+
+Or alternatively with separate handlers per event:
+
+[source,asm]
+----
+VirtualEvent  OnNetComConnected,    WM_APP + 100
+VirtualEvent  OnNetComDisconnected, WM_APP + 101
+VirtualEvent  OnNetComClosed,       WM_APP + 102
+
+Method MyApp.OnNetComConnected, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, FALSE    ;Disable (connected)
+  xor eax, eax
+MethodEnd
+
+Method MyApp.OnNetComDisconnected, uses xsi, wParam:WPARAM, lParam:LPARAM
+  SetObject xsi
+  OCall [xsi].SndDlg::SendDlg.CtlsEnable, TRUE     ;Enable (disconnected)
+  xor eax, eax
+MethodEnd
+----
+
+== Behaviour
+
+[cols="1,3"]
+|===
+| Scenario | Behaviour
+
+| `hNotifyWnd == NULL` (default)
+| No PostMessage, no overhead. Server mode.
+
+| `hNotifyWnd` set
+| PostMessage after each life cycle callback. Client/GUI mode.
+
+| Window closed
+| PostMessage fails silently (Windows ignores messages to invalid HWNDs)
+
+| Several connections
+| Every connection posts separately. wParam identifies the connection.
+|===
+
+== Advantages
+
+* **Zero cost for servers:** hNotifyWnd = NULL → no PostMessage, no branch overhead
+  (only one comparison per callback)
+* **No PostMessage boilerplate in protocol callbacks:** the developer only writes the message
+  handler in the main window
+* **Thread-safe by design:** PostMessage is thread-safe in Windows
+* **Opt-in:** existing code works unchanged
+* **Extensible:** new events can be added without breaking existing messages
+
+== Limitations
+
+* Data events (`ProcessData`, `IsDataComplete?`) are NOT posted as messages (too frequent and
+  pointless for the UI)
+* The protocol callback in the worker thread is kept (for connection cleanup, QueueDestroy,
+  Close etc.) — the message is an additional notification, not a replacement
+* *Correction 2026-11-29:* pConnection in wParam is *not* valid when the message is processed.
+  The destruction only waits for the delivery of OnClosed in the worker, not for the UI thread:
+  after that the supervisor can destroy the connection at any time and hand the memory to a new
+  connection (review finding O17). The message therefore has to carry the connection ID
+  (`dConnectionId`), e.g. in lParam, and the UI thread may use the connection only through
+  `NetComEngine.AcquireConnection(pConnection, dConnectionId)` / `ReleaseConnection`.
+  Event-specific values (error code) then need another way. With the planned handle model (O37:
+  only the ID instead of pointer + ID) the ID alone is enough.
+
+== Status
+
+Not implemented yet. Documented as a design proposal for a future version.
+Only sensible together with or after the handle model (O37), see `../Roadmap.adoc`.

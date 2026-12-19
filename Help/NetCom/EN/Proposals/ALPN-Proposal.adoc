@@ -1,0 +1,263 @@
+= ALPN (Application-Layer Protocol Negotiation) — Design Proposal
+:author: ObjAsm
+:revdate: 2026-11-30
+:toc:
+
+== Status
+
+Not implemented yet. Recorded as a design proposal for a future version.
+Requires: Windows 8.1 / Server 2012 R2 (SECPKG_ATTR_APPLICATION_PROTOCOL).
+
+NOTE: As of 2026-11-30 the configuration is transferred by `TLS_Context.ApplyConfig`
+(implemented in `TLS_SChannelContext`); NetCom itself does not need any change for ALPN. The
+proposed query method is called `GetNegotiatedALPN` here, because `TLS_Context.GetNegotiatedProtocol`
+already returns the negotiated TLS version. Overview of all planned changes: `../Roadmap.adoc`.
+
+== Motivation
+
+ALPN (RFC 7301) lets client and server negotiate during the TLS handshake which application
+protocol is spoken over the encrypted connection.
+
+Typical use cases:
+
+* *HTTP/2*: the client offers `h2` and `http/1.1`, the server chooses `h2` if supported
+* *gRPC*: requires ALPN with `h2`
+* *MQTT over TLS*: can use `mqtt` as protocol ID
+* *Custom protocols*: own protocol IDs for multi-protocol servers
+
+Without ALPN the client would have to connect first and then negotiate the protocol separately
+(an additional round trip). ALPN integrates the negotiation into the TLS handshake itself.
+
+== How SChannel implements ALPN
+
+=== Client side: ALPN list in the first ISC call
+
+The client passes a list of requested protocols as an additional input buffer to
+`InitializeSecurityContext`:
+
+----
+InputBufferDesc:
+  Buffer[0]: SECBUFFER_TOKEN (NULL for the first call)
+  Buffer[1]: SECBUFFER_APPLICATION_PROTOCOLS  ← NEW
+             Contains: SEC_APPLICATION_PROTOCOL_LIST
+----
+
+=== Data structure
+
+[source,c]
+----
+// Header (per negotiation extension)
+typedef struct {
+  SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT ProtoNegoExt;  // = SecApplicationProtocolNegotiationExt_ALPN
+  unsigned short ProtocolListSize;                         // size of the following protocol array
+  // Followed by: length-prefixed protocol strings (as in RFC 7301)
+  // e.g.: 02 'h' '2'  08 'h' 't' 't' 'p' '/' '1' '.' '1'
+} SEC_APPLICATION_PROTOCOL_LIST;
+
+// Container for the SecBuffer
+typedef struct {
+  unsigned long  ProtocolListsSize;   // total size of all lists
+  SEC_APPLICATION_PROTOCOL_LIST ProtocolList[1];  // variable length
+} SEC_APPLICATION_PROTOCOLS;
+----
+
+The protocol strings are *length-prefixed* (1 byte length + N bytes protocol ID), identical to
+the wire format in RFC 7301.
+
+=== Server side: automatic negotiation
+
+The server does *not* need to configure ALPN explicitly. SChannel automatically chooses the
+first protocol of the client list that the server supports. The server can query the
+negotiated protocol after the handshake.
+
+If the server wants to accept *only certain* protocols, it can also pass an ALPN list to
+`AcceptSecurityContext` (analogous to the client).
+
+=== Querying the result (after the handshake)
+
+[source,c]
+----
+SecPkgContext_ApplicationProtocol alpnResult;
+QueryContextAttributes(&hContext, SECPKG_ATTR_APPLICATION_PROTOCOL, &alpnResult);
+
+// alpnResult.ProtoNegoStatus:
+//   SecApplicationProtocolNegotiationStatus_Success = negotiation successful
+//   SecApplicationProtocolNegotiationStatus_None    = no ALPN (peer does not support it)
+// alpnResult.Protocol: the negotiated protocol string
+// alpnResult.ProtocolSize: length of the string
+----
+
+Minimum: Windows 8.1 / Server 2012 R2 for `SECPKG_ATTR_APPLICATION_PROTOCOL`.
+
+== Proposed design
+
+=== Configuration in TLS_Connection_Config
+
+[source,asm]
+----
+; New fields:
+DefineVariable  pALPNProtocols,     POINTER,  NULL    ; → SEC_APPLICATION_PROTOCOLS (owned, heap)
+DefineVariable  dALPNSize,          DWORD,    0       ; total size of the buffer
+
+; New methods:
+VirtualMethod   SetALPNProtocols,   POINTER, DWORD    ; pProtoList (ANSI array), dCount
+VirtualMethod   GetALPNProtocols,   POINTER, POINTER  ; out ppBuffer, out pdSize
+----
+
+=== Builder method: SetALPNProtocols
+
+The developer passes a simple array of ANSI strings:
+
+[source,asm]
+----
+; Application:
+.data
+  ALPNList  POINTER  offset szH2, offset szHTTP11, 0   ; NULL-terminated array
+.const
+  CStrA szH2,      "h2"
+  CStrA szHTTP11,  "http/1.1"
+.code
+
+OCall pConfig::TLS_Connection_Config.SetALPNProtocols, addr ALPNList, 2
+----
+
+Internally `SetALPNProtocols` builds the `SEC_APPLICATION_PROTOCOLS` structure:
+1. Compute the total size (header + all length-prefixed strings)
+2. Allocate it on the heap
+3. Fill the header (`SecApplicationProtocolNegotiationExt_ALPN`, size)
+4. Copy the protocol strings length-prefixed
+
+=== Passing it to ISC (client, first call)
+
+In `StartClientHandshake`, in the first `InitializeSecurityContext` call:
+
+[source,asm]
+----
+; Today: pInput = NULL (first call, no input token)
+; NEW: if ALPN is configured, pInput = BufferDesc with SECBUFFER_APPLICATION_PROTOCOLS
+
+.if [xsi].pALPNProtocols != NULL
+  ; InputBufferDesc with 1 buffer (SECBUFFER_APPLICATION_PROTOCOLS)
+  mov InBuffer.cbBuffer, [xsi].dALPNSize
+  mov InBuffer.BufferType, SECBUFFER_APPLICATION_PROTOCOLS
+  m2m InBuffer.pvBuffer, [xsi].pALPNProtocols, xax
+  ; pInput = addr InBufferDesc (instead of NULL)
+.endif
+----
+
+=== Passing it to ASC (server, optional)
+
+If the server wants to filter ALPN, the same is done in `ProcessHandshakeData` (first ASC call).
+Without an explicit server ALPN list, SChannel accepts all client proposals.
+
+=== Querying the result: OnHandshakeComplete
+
+After the handshake the protocol can query the negotiated ALPN:
+
+[source,asm]
+----
+; In Protocol.OnHandshakeComplete:
+mov xbx, pConnection
+mov xbx, [xbx].$Obj(NetComConnection).pTLSContext
+lea xdi, [xbx].$Obj(TLS_SChannelContext).hSecurityContext
+invoke QueryContextAttributes, xdi, SECPKG_ATTR_APPLICATION_PROTOCOL, addr alpnResult
+
+; alpnResult.ProtoNegoStatus == SecApplicationProtocolNegotiationStatus_Success?
+; alpnResult.ProtocolId[0..ProtocolIdSize-1] contains the protocol string
+----
+
+=== Convenience method in TLS_Context
+
+Instead of letting the developer call `QueryContextAttributes` directly:
+
+[source,asm]
+----
+; New method in TLS_SChannelContext:
+VirtualMethod   GetNegotiatedALPN,  POINTER, POINTER  ; out ppProto, out pdLen
+; Return: eax = TRUE if ALPN was negotiated, FALSE if not
+; ppProto points into an internal structure (not copied, valid as long as the context lives)
+----
+
+== Example: HTTP/2 client
+
+[source,asm]
+----
+; Create the config:
+New TLS_Connection_Config
+OCall xax::TLS_Connection_Config.Init, xsi
+OCall xax::TLS_Connection_Config.SetTargetName, $OfsCStr("www.example.com")
+OCall xax::TLS_Connection_Config.SetALPNProtocols, addr ALPNList, 2
+
+; After the handshake (in OnHandshakeComplete):
+local pProto:POINTER, dProtoLen:DWORD
+mov xbx, pConnection
+mov xbx, [xbx].$Obj(NetComConnection).pTLSContext
+OCall xbx::TLS_SChannelContext.GetNegotiatedALPN, addr pProto, addr dProtoLen
+.if eax != FALSE
+  ; pProto points to "h2" or "http/1.1"
+  ; protocol specific logic here...
+.endif
+----
+
+== Constants (required)
+
+[source,asm]
+----
+; Buffer type for InputBufferDesc
+SECBUFFER_APPLICATION_PROTOCOLS         equ   12
+
+; Enum: SEC_APPLICATION_PROTOCOL_NEGOTIATION_EXT
+SecApplicationProtocolNegotiationExt_ALPN equ  1
+
+; Query attribute
+SECPKG_ATTR_APPLICATION_PROTOCOL        equ   2Eh  ; 46 decimal
+
+; Status enum
+SecApplicationProtocolNegotiationStatus_None    equ  0
+SecApplicationProtocolNegotiationStatus_Success equ  1
+SecApplicationProtocolNegotiationStatus_SelectedClientOnly equ 2
+----
+
+== Summary of the changes
+
+[cols="1,3"]
+|===
+| File | Change
+
+| `TLS_Connection_Config.inc`
+| New fields `pALPNProtocols`/`dALPNSize`, new methods `SetALPNProtocols`/`GetALPNProtocols`
+
+| `TLS_Context.inc` or `TLS_SChannelContext.inc`
+| New fields `pALPNProtocols`/`dALPNSize` (taken over from the config)
+
+| `TLS_SChannelContext.inc` (ApplyConfig)
+| Take over the ALPN buffer from the config
+
+| `TLS_SChannelContext.inc` (StartClientHandshake)
+| Extend the first ISC call by the ALPN input buffer (if configured)
+
+| `TLS_SChannelContext.inc` (ProcessHandshakeData server)
+| Optional: ALPN input buffer for ASC (server-side filtering)
+
+| `TLS_SChannelContext.inc`
+| New method `GetNegotiatedALPN`
+
+| `schannel.inc` or inline
+| New constants/structures (SECBUFFER_APPLICATION_PROTOCOLS, etc.)
+|===
+
+== Limitations
+
+* Minimum: Windows 8.1 / Server 2012 R2
+* If the peer does not support ALPN, `QueryContextAttributes` returns the status `None`
+  — this is not an error, the connection works anyway (fallback to the implicit protocol)
+* ALPN strings are case-sensitive and at most 255 bytes long (RFC 7301)
+* The IANA ALPN Protocol ID registry defines the official IDs:
+  `h2`, `http/1.1`, `spdy/3.1`, `mqtt`, etc.
+
+== Effort
+
+Estimated: low to medium effort.
+The main work is building the `SEC_APPLICATION_PROTOCOLS` structure correctly and extending the
+first ISC call by the additional input buffer. The rest (query, config fields) is
+straightforward.

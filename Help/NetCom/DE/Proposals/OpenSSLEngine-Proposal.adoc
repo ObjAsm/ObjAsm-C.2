@@ -1,0 +1,123 @@
+= OpenSSL als alternative TLS-Engine — Designvorschlag
+:author: ObjAsm
+:revdate: 2026-12-04
+:toc:
+
+== Status
+
+Noch nicht implementiert. Notiert als Designvorschlag für zukünftige Version.
+Großes, eigenständiges Vorhaben auf `TLS_Context`-Ebene. Vor Implementierung sollte dieses
+Dokument zu einer vollständigen Spezifikation ausgebaut werden. Die Vorarbeit in NetCom ist
+erledigt: Die Record-Verarbeitung liegt im TLS-Kontext (O40, O41, siehe den Hinweis in
+„Engine-Abstraktion“).
+
+== Motivation
+
+Aktuell ist die einzige TLS-Engine `TLS_SChannelContext` (Windows SChannel/SSPI). Eine
+OpenSSL-basierte Engine (`TLS_OpenSSLContext`) wäre sinnvoll für:
+
+* Plattform-unabhängiges Verhalten (identische Cipher-Auswahl über Windows-Versionen hinweg)
+* Zugriff auf Cipher/Features die SChannel nicht bietet
+* Zertifikate/Schlüssel direkt aus PEM-Dateien ohne Windows-Cert-Store
+
+== Zwei getrennte Fragestellungen
+
+Es ist wichtig, zwei Dinge auseinanderzuhalten, die oft vermischt werden:
+
+[cols="1,3"]
+|===
+| Ebene | Bedeutung
+
+| Zertifikats-*Quelle*
+| Woher kommt das Zertifikat (Windows-Store, PEM-Datei, OpenSSL-Store)? →
+  Lösung über CertProvider-Ableitung.
+
+| TLS-*Engine*
+| Wer führt Handshake / Encrypt / Decrypt aus (SChannel, OpenSSL)? →
+  Lösung über `TLS_Context`-Ableitung.
+|===
+
+Nur eine PEM-Quelle bei weiterhin SChannel als Engine benötigt **keine** neue Engine — ein
+Provider der das PEM lädt und in ein Windows-`CERT_CONTEXT` konvertiert, reicht (siehe
+Abschnitt "Certificate Provider Hierarchie" in TLS-Architecture.adoc).
+
+== Engine-Abstraktion (TLS_Context)
+
+----
+TLS_Context  (abstrakt: Encrypt/Decrypt/Handshake)
+├── TLS_SChannelContext   (Windows SSPI)   ← existiert
+└── TLS_OpenSSLContext     (NEU)            ← eigene Engine (BIO, SSL_CTX, SSL)
+----
+
+Eine OpenSSL-Engine müsste die vollständige Handshake-State-Machine, Encrypt/Decrypt und die
+BIO-Anbindung an den bestehenden IOCP-Datenpfad (`ReadReceived`, `DeliverPlaintext`,
+`QueueSendRaw`) abbilden.
+
+NOTE: Seit 2026-12-04 (`TLS_Context` C.2.8, O40 und O41) liegt die Record-Verarbeitung im
+TLS-Kontext: `NetComConnection` ruft `TLS_Context.SendData` und `TLS_Context.ProcessReceived` auf
+und greift nicht mehr auf die Buffer des Kontexts zu; der Reassembly-Buffer gehört zu
+`TLS_SChannelContext`. Ein `TLS_OpenSSLContext` implementiert diese beiden Methoden mit eigenen
+Buffern (z.B. Memory-BIOs) und nutzt dieselben NetCom-Methoden wie `TLS_SChannelContext`
+(`ReadReceived`, `DeliverPlaintext`, `QueueSendRaw`, `FlushPendingTLS`, `ShutdownSend`; siehe
+`../TLS-Architecture.adoc`, Abschnitt „Schichtgrenze NetCom / TLS-Kontext“). `Encrypt`, `Decrypt`
+und `ProcessHandshakeData` sind in `TLS_Context` weiterhin abstrakt deklariert, obwohl NetCom sie
+nicht aufruft; sie müssten implementiert oder aus der Schnittstelle genommen werden.
+Wie `TLS_SChannelContext` würde ein `TLS_OpenSSLContext` nach `NetCom` geladen; NetCom selbst
+kennt nur `TLS_Context` (Ladereihenfolge siehe `../TLS-Architecture.adoc`).
+
+== Provider-Rückgabetyp: der eigentliche Kopplungspunkt
+
+Der heutige Vertrag lautet: `GetServerCert` / `GetClientCert` liefern ein Windows
+`PCCERT_CONTEXT`. Das ist SChannel-spezifisch — `TLS_SChannelContext` steckt den Wert direkt in
+`SCHANNEL_CRED.paCred`. OpenSSL arbeitet dagegen mit `X509*` / `EVP_PKEY*`.
+
+Für echte Engine-Unabhängigkeit müsste der Provider-Rückgabetyp von `PCCERT_CONTEXT` auf ein
+**opakes Credential-Handle** abstrahiert werden, das jede Engine selbst interpretiert.
+
+== Design-Entscheidung: KEIN Format-Enum am Provider
+
+Es wurde erwogen, die CertProvider mit einem Enum (z.B. `dCertFormat = { SCHANNEL, OPENSSL }`)
+zu versehen, um „die Verwendung zu erkennen". Davon wird **abgeraten**:
+
+* Ein solches Enum wäre eine Laufzeit-Typprüfung, die die Typsicherheit ersetzt, die das
+  ObjAsm-Objektsystem bereits über Vererbung und Objekt-ID bietet (Anti-Pattern, vergleichbar
+  mit `switch(type)` statt Polymorphie).
+* Die *Klasse selbst* ist bereits die Kennzeichnung: Ein OpenSSL-Provider ist ohnehin eine
+  eigene Ableitung (`TLS_OpenSSLServerCertProvider`). Eine Engine akzeptiert die passende
+  Provider-Familie über die Vererbungshierarchie, nicht über einen Datenfeld-Wert.
+* Ein Enum würde eine Inkompatibilität nur *beschreiben*, statt sie zu lösen. Die eigentliche
+  Entkopplung passiert über den abstrahierten Rückgabetyp (siehe oben) und die
+  `TLS_Context`-Ableitung.
+
+Falls eine explizite Kompatibilitätsprüfung zwischen Provider und aktiver Engine gewünscht ist,
+ist der idiomatische Weg eine polymorphe `VirtualMethod IsCompatibleWith, pContext` oder eine
+Prüfung der Objekt-ID — nicht ein Format-Enum als Instanzvariable.
+
+Ein Enum wäre nur dann gerechtfertigt, wenn *ein einziger* Provider *mehrere* Formate
+zurückgeben könnte (heterogene Rückgabe). Das ist weder der Fall noch wünschenswert — ein
+Provider sollte genau ein Format liefern.
+
+== Zusammenfassung der benötigten Änderungen (grob)
+
+[cols="1,3"]
+|===
+| Bereich | Änderung
+
+| `TLS_Context.inc`
+| Ggf. Rückgabetyp-Abstraktion für Credentials definieren (opakes Handle statt CERT_CONTEXT)
+
+| `TLS_OpenSSLContext.inc/.asm`
+| Neue Engine: SSL_CTX/SSL/BIO, Handshake-State-Machine, `SendData` / `ProcessReceived`,
+  IOCP-Anbindung
+
+| CertProvider
+| Neue Ableitungen (`TLS_OpenSSL*CertProvider`) die X509/EVP_PKEY liefern — KEIN Format-Enum
+
+| Abhängigkeiten
+| OpenSSL-Bibliotheken (libssl/libcrypto) + UASM-Include-Übersetzungen der benötigten APIs
+|===
+
+== Aufwand
+
+Hoch. Eigenständiges Teilprojekt. Sinnvoll erst wenn ein konkreter Bedarf für eine
+plattform-unabhängige oder SChannel-fremde TLS-Engine besteht.
