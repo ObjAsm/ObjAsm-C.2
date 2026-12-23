@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-based Receive
 :author: ObjAsm
-:revdate: 2026-12-06
+:revdate: 2026-12-23
 
 == Overview
 
@@ -392,7 +392,9 @@ WSARecv completion → OnReceived → TLS_Context.ProcessReceived
   (measured on Windows 10 up to `TLS_SChannelContext` C.2.5: server HelloRequest, client
   ClientHello).
 * A `SEC_I_RENEGOTIATE` after our close_notify (TLS 1.3 post-handshake message) no longer starts
-  a handshake; the state stays SHUTDOWN (not testable on Windows 10).
+  a handshake; the state stays SHUTDOWN. The message is still passed to ISC/ASC
+  (`SkipPostHandshake`, since C.2.15), otherwise `DecryptMessage` fails for the data that follows.
+  An output token is dropped.
 * If the peer does not answer at all, the `NetComSupervisor` closes the connection abortively
   after `dTLSShutdownTimeout` (5 s without activity). Without a supervisor this timeout does
   not exist.
@@ -588,11 +590,11 @@ connection stayed open with a broken record stream.
 
 == Session Cache
 
-`dwSessionLifespan = 1` in `SCHANNEL_CRED` (client mode) effectively disables the Windows TLS
+`dwSessionLifespan = 1` in the credentials (client mode) effectively disables the Windows TLS
 session cache. Without it SChannel may attempt session resumption and send encrypted data that
 the fresh security context cannot decrypt (`SEC_E_INVALID_TOKEN`).
 
-On the server side the `SCHANNEL_CRED` sets no lifespan (0 = SChannel default). Since the
+On the server side the credentials set no lifespan (0 = SChannel default). Since the
 contexts share the credential handle (<<cred-cache>>, O20), SChannel resumes TLS 1.2 sessions of
 earlier connections (session ID); with one handle per connection it did not. `ValidatePeer` runs
 on a resumed handshake as on a full one: with `bMutualAuth` the server validates the client
@@ -911,6 +913,10 @@ Contexts that get the same config share their SSPI credential handle (O20,
   SHA-1 thumbprint of the certificate (`CERT_HASH_PROP_ID`), protocols, flags, session lifespan,
   minimum and maximum cipher strength and the cipher suites. A context with its own values (set
   directly on the context) gets its own entry, never a wrong one.
+* *TLS 1.3:* `AcquireSChannelHandle` (the only caller of `AcquireCredentialsHandle`) turns the
+  `SCHANNEL_CRED` into `SCH_CREDENTIALS` + `TLS_PARAMETERS` (since C.2.15); with `SCHANNEL_CRED`
+  SChannel never negotiates TLS 1.3. The `SCHANNEL_CRED` itself is used with cipher suites
+  (ALG_IDs) and if Windows rejects `SCH_CREDENTIALS`; the connection then uses TLS 1.2 at most.
 * *Use:* `AcquireCredentials` takes an entry (`Acquire`, counter + 1) and copies its handle into
   `hCredential`; `ReleaseCredentials` (in `Done` and before new credentials) returns it
   (`Release`) and never calls `FreeCredentialsHandle` for a shared handle. On a miss
@@ -1165,7 +1171,7 @@ An own provider that also loads certificates from a Windows store should derive 
 `SetSearchCriteria` / `SetStoreScope` (e.g. in its own `Init`).
 
 NOTE: `FindCert` always returns a Windows `CERT_CONTEXT`, because `TLS_SChannelContext` passes
-it directly to `AcquireCredentialsHandle` (via `SCHANNEL_CRED.paCred`). Providers that load
+it directly to `AcquireCredentialsHandle` (via `paCred`). Providers that load
 from other sources (e.g. PEM files) must convert their certificate into a `CERT_CONTEXT`
 before they return it.
 

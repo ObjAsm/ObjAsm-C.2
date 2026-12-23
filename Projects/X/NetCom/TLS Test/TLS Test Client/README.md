@@ -218,8 +218,8 @@ Notes:
 
 - The address list only contains IPv4 addresses (`INTERNET_PROTOCOL_VERSION equ 4`).
 - Timeouts are limited to 429 s.
-- The library uses `SCHANNEL_CRED`: cipher restrictions work on ALG_IDs, not on named cipher
-  suites. Windows 10 SChannel does not negotiate TLS 1.3.
+- Cipher restrictions work on ALG_IDs, not on named cipher suites, and limit the connection to
+  TLS 1.2. Windows 10 SChannel does not negotiate TLS 1.3.
 - Messages are counted, not compared with the sent data.
 - The client GUI features (settings dialog, test options, pause/resume, abort) have been built
   but not yet exercised systematically.

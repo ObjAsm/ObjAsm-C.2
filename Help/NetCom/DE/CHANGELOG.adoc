@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-06
+:revdate: 2026-12-23
 
 Nennenswerte Änderungen an NetCom und der TLS-Schicht, neueste oben. Jeder Eintrag gliedert sich
 in Hinzugefügt, Geändert, Behoben und Entfernt. Die Versionen der einzelnen Objekte stehen in den
@@ -42,6 +42,13 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 
 === Geändert
 
+* TLS 1.3 funktioniert unter Windows 11 und ab Server 2022: Die Credentials werden mit
+  `SCH_CREDENTIALS` / `TLS_PARAMETERS` angefordert statt mit dem veralteten `SCHANNEL_CRED`, mit dem
+  SChannel nie TLS 1.3 aushandelte. Mit der Default-Maske verwenden solche Systeme jetzt TLS 1.3,
+  wenn die Gegenstelle es unterstützt. `SCHANNEL_CRED` wird weiter verwendet und begrenzt die
+  Verbindung auf TLS 1.2, wenn Cipher-Suites (ALG_IDs) gesetzt sind oder Windows `SCH_CREDENTIALS`
+  ablehnt (vor Windows 10 1809). `TLS_SChannelContext.inc` C.2.15,
+  `TLS_SChannelCredCache.inc` C.1.1 (O2).
 * Fordert ein Server ein Client-Zertifikat an und hat der Client keins (kein
   `TLS_ClientCertProvider`, oder er liefert keins), setzt der Client den Handshake ohne Zertifikat
   fort, und der Server entscheidet. Bisher brach der Client mit `TLS_CLIENT_CERT_REQUIRED` bzw.
@@ -131,6 +138,11 @@ Die englische Fassung (`../EN/CHANGELOG.adoc`) wird gleichzeitig gepflegt.
 
 === Behoben
 
+* TLS 1.3: Daten, die die Gegenstelle nach einer Post-Handshake-Nachricht (NewSessionTicket,
+  KeyUpdate) sendete, gingen mit `TLS_DECRYPT_ERROR` verloren, wenn die Nachricht nach unserem
+  close_notify eintraf, z.B. die Antwort auf eine Anfrage, der sofort `Disconnect` folgt. Die
+  Nachricht wird jetzt an SChannel übergeben (`SkipPostHandshake`).
+  `TLS_SChannelContext.inc` C.2.15.
 * Eine Cipher-Suite-Einschränkung ging still verloren, wenn `TLS_Connection_Config.SetCipherSuites`
   ihre Kopie nicht anlegen konnte: Der Handshake lief dann mit allen SChannel-Standard-Cipher-Suites
   (fail open). Jetzt bleibt die Einschränkung als „nicht verfügbar“ erhalten, und der Handshake

@@ -1,6 +1,6 @@
 = NetCom/TLS – Changelog
 :toc:
-:revdate: 2026-12-06
+:revdate: 2026-12-23
 
 Notable changes to NetCom and the TLS layer, newest first. Every entry is divided into Added,
 Changed, Fixed and Removed. The versions of the individual objects are in the `Version:` lines of
@@ -41,6 +41,12 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 
 === Changed
 
+* TLS 1.3 works on Windows 11 and Server 2022 or later: the credentials are acquired with
+  `SCH_CREDENTIALS` / `TLS_PARAMETERS` instead of the deprecated `SCHANNEL_CRED`, with which SChannel
+  never negotiated TLS 1.3. With the default mask such systems now use TLS 1.3 if the peer supports
+  it. `SCHANNEL_CRED` is still used, and limits the connection to TLS 1.2, if cipher suites
+  (ALG_IDs) are set or if Windows rejects `SCH_CREDENTIALS` (before Windows 10 1809).
+  `TLS_SChannelContext.inc` C.2.15, `TLS_SChannelCredCache.inc` C.1.1 (O2).
 * When a server requests a client certificate and the client has none (no
   `TLS_ClientCertProvider`, or it returns none), the client goes on with the handshake without a
   certificate and the server decides. Before, the client aborted with `TLS_CLIENT_CERT_REQUIRED`
@@ -128,6 +134,10 @@ New entries go under "Unreleased" first and get a date when they are merged. The
 
 === Fixed
 
+* TLS 1.3: data that the peer sent after a post-handshake message (NewSessionTicket, KeyUpdate) was
+  lost with `TLS_DECRYPT_ERROR` if the message arrived after our close_notify, e.g. the reply to a
+  request that is followed by `Disconnect` at once. The message is now passed to SChannel
+  (`SkipPostHandshake`). `TLS_SChannelContext.inc` C.2.15.
 * A cipher suite restriction was dropped silently when `TLS_Connection_Config.SetCipherSuites`
   could not allocate its copy: the handshake then used all SChannel default cipher suites (fail
   open). Now the restriction is kept as "not available", and the handshake fails with

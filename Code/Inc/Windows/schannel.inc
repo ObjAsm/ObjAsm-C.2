@@ -53,6 +53,37 @@ SCHANNEL_CRED ends
 PSCHANNEL_CRED typedef ptr SCHANNEL_CRED
 
 ; --------------------------------------------------------------------------------------------------
+;    SCH_CREDENTIALS Structure (Windows 10 1809 / Server 2019 and later, required for TLS 1.3)
+; --------------------------------------------------------------------------------------------------
+
+SCH_CREDENTIALS_VERSION         equ   5
+
+TLS_PARAMETERS struct
+  cAlpnIds                DWORD     ?     ;Number of ALPN IDs
+  rgstrAlpnIds            POINTER   ?     ;-> Array of UNICODE_STRING
+  grbitDisabledProtocols  DWORD     ?     ;SP_PROT_* flags of the disabled protocols, 0 = system default
+  cDisabledCrypto         DWORD     ?     ;Number of CRYPTO_SETTINGS
+  pDisabledCrypto         POINTER   ?     ;-> Array of CRYPTO_SETTINGS
+  dwFlags                 DWORD     ?     ;TLS_PARAMS_OPTIONAL (server only) or 0
+TLS_PARAMETERS ends
+PTLS_PARAMETERS typedef ptr TLS_PARAMETERS
+
+SCH_CREDENTIALS struct
+  dwVersion               DWORD     ?     ;Must be SCH_CREDENTIALS_VERSION
+  dwCredFormat            DWORD     ?     ;Credential format
+  cCreds                  DWORD     ?     ;Number of credentials (certificates)
+  paCred                  POINTER   ?     ;-> Array of PCCERT_CONTEXT
+  hRootStore              HANDLE    ?     ;Optional root certificate store
+  cMappers                DWORD     ?     ;Number of credential mappers
+  aphMappers              POINTER   ?     ;-> Array of mapper pointers
+  dwSessionLifespan       DWORD     ?     ;Session cache lifetime (ms)
+  dwFlags                 DWORD     ?     ;SCH_CRED_* flags
+  cTlsParameters          DWORD     ?     ;Number of TLS_PARAMETERS
+  pTlsParameters          POINTER   ?     ;-> Array of TLS_PARAMETERS
+SCH_CREDENTIALS ends
+PSCH_CREDENTIALS typedef ptr SCH_CREDENTIALS
+
+; --------------------------------------------------------------------------------------------------
 ;    SCHANNEL_CRED Flags
 ; --------------------------------------------------------------------------------------------------
 

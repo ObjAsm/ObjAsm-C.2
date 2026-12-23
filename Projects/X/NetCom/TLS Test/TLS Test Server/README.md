@@ -307,8 +307,8 @@ via `SslStream`); the TLS Test client with mutual auth and server name check wor
 ## Limitations
 
 - Timeouts are limited to 429 s.
-- The library uses `SCHANNEL_CRED`. Cipher restrictions therefore work on ALG_IDs, not on named
-  cipher suites. Windows 10 SChannel does not negotiate TLS 1.3.
+- Cipher restrictions work on ALG_IDs, not on named cipher suites, and limit the connection to
+  TLS 1.2. Windows 10 SChannel does not negotiate TLS 1.3.
 - Changing the port recreates the listeners with `StopListening` / `StartListening`. Existing
   connections are not affected.
 - The settings dialog and the Actions menu have been built but not yet exercised systematically

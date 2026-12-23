@@ -1,6 +1,6 @@
 = NetCom TLS Architecture – Chain-basiertes Receive
 :author: ObjAsm
-:revdate: 2026-12-06
+:revdate: 2026-12-23
 
 == Überblick
 
@@ -391,7 +391,9 @@ WSARecv Completion → OnReceived → TLS_Context.ProcessReceived
   Ohne den Control-Token erzeugen ISC/ASC eine Renegotiation statt des close_notify (gemessen
   unter Windows 10 bis `TLS_SChannelContext` C.2.5: Server HelloRequest, Client ClientHello).
 * Ein `SEC_I_RENEGOTIATE` nach unserem close_notify (TLS 1.3 Post-Handshake-Nachricht) startet
-  keinen Handshake mehr; der Zustand bleibt SHUTDOWN (unter Windows 10 nicht testbar).
+  keinen Handshake mehr; der Zustand bleibt SHUTDOWN. Die Nachricht geht trotzdem an ISC/ASC
+  (`SkipPostHandshake`, seit C.2.15), sonst scheitert `DecryptMessage` an den folgenden Daten. Ein
+  Ausgabe-Token wird verworfen.
 * Antwortet der Peer gar nicht, schließt der `NetComSupervisor` die Verbindung nach
   `dTLSShutdownTimeout` (5 s ohne Aktivität) abortiv. Ohne Supervisor gibt es diesen Timeout
   nicht.
@@ -591,12 +593,12 @@ Vorher (`QueueSendTLS`) blieb die Verbindung mit einem kaputten Record-Strom off
 
 == Session-Cache
 
-`dwSessionLifespan = 1` in `SCHANNEL_CRED` (Client-Modus) deaktiviert effektiv
+`dwSessionLifespan = 1` in den Credentials (Client-Modus) deaktiviert effektiv
 den Windows TLS-Session-Cache. Ohne dies kann SChannel Session-Resumption
 versuchen und verschlüsselte Daten senden die der frische Security-Context
 nicht entschlüsseln kann (`SEC_E_INVALID_TOKEN`).
 
-Auf der Server-Seite setzt das `SCHANNEL_CRED` keine Lebensdauer (0 = SChannel-Standard). Seit die
+Auf der Server-Seite setzen die Credentials keine Lebensdauer (0 = SChannel-Standard). Seit die
 Kontexte sich das Credential-Handle teilen (<<cred-cache>>, O20), nimmt SChannel TLS-1.2-Sessions
 früherer Verbindungen wieder auf (Session-ID); mit einem Handle pro Verbindung tat es das nicht.
 `ValidatePeer` läuft bei einem wieder aufgenommenen Handshake wie bei einem vollen: Mit
@@ -920,6 +922,11 @@ Schlüssel).
   Flags, Session-Lebensdauer, minimale und maximale Cipher-Stärke und die Cipher-Suites. Ein
   Kontext mit eigenen Werten (direkt am Kontext gesetzt) bekommt einen eigenen Eintrag, nie einen
   falschen.
+* *TLS 1.3:* `AcquireSChannelHandle` (der einzige Aufrufer von `AcquireCredentialsHandle`) setzt das
+  `SCHANNEL_CRED` in `SCH_CREDENTIALS` + `TLS_PARAMETERS` um (seit C.2.15); mit `SCHANNEL_CRED`
+  handelt SChannel nie TLS 1.3 aus. Das `SCHANNEL_CRED` selbst wird mit Cipher-Suites (ALG_IDs)
+  verwendet und wenn Windows `SCH_CREDENTIALS` ablehnt; die Verbindung verwendet dann höchstens
+  TLS 1.2.
 * *Benutzung:* `AcquireCredentials` nimmt einen Eintrag (`Acquire`, Zähler + 1) und kopiert sein
   Handle nach `hCredential`; `ReleaseCredentials` (in `Done` und vor neuen Credentials) gibt ihn
   zurück (`Release`) und ruft für ein geteiltes Handle nie `FreeCredentialsHandle` auf. Bei einem
@@ -1171,7 +1178,7 @@ Ein eigener Provider, der Zertifikate ebenfalls aus einem Windows-Store lädt, s
 / `SetStoreScope` konfiguriert (z.B. im eigenen `Init`).
 
 NOTE: `FindCert` liefert immer ein Windows-`CERT_CONTEXT`, da `TLS_SChannelContext` dieses direkt
-an `AcquireCredentialsHandle` (via `SCHANNEL_CRED.paCred`) übergibt. Provider, die aus anderen
+an `AcquireCredentialsHandle` (via `paCred`) übergibt. Provider, die aus anderen
 Quellen laden (z.B. PEM-Dateien), müssen ihr Zertifikat entsprechend in ein `CERT_CONTEXT`
 konvertieren, bevor sie es zurückgeben.
 

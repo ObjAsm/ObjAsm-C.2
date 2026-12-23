@@ -1,7 +1,7 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelContext.inc
 ; Author:     Kai Liebenau
-; Version:    C.2.14
+; Version:    C.2.15
 ; Purpose:    ObjAsm SChannel/SSPI-based implementation of TLS_Context.
 ;             Manages SSPI credentials, security contexts, internal reassembly and encryption
 ;             buffers for TLS record processing.
@@ -9,7 +9,15 @@
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/sspi/
 ; Notes:      Requires TLS_Context, TLS_Connection_Config and NetCom to be loaded before this file.
 ;             Includes TLS_SChannelCredCache.inc (credential cache, compiled into this library).
-;             Version C.2.14, December 2026
+;             Version C.2.15, December 2026
+;               - TLS 1.3 (O2): the credentials are acquired with SCH_CREDENTIALS
+;                 (AcquireSChannelHandle in TLS_SChannelCredCache.inc). Before, SChannel never
+;                 negotiated TLS 1.3 because of the deprecated SCHANNEL_CRED. A cipher suite
+;                 restriction (ALG_IDs) still limits the connection to TLS 1.2.
+;               - TLS 1.3 post-handshake messages after our close_notify are passed to SChannel (new
+;                 SkipPostHandshake). Before, the data that followed them was lost with
+;                 TLS_DECRYPT_ERROR.
+;             Version C.2.14
 ;               - Credential cache (O20 part 2): with a TLS_Connection_Config whose cache is on
 ;                 (default), ApplyConfig takes the TLS_SChannelCredCache of the config (created on
 ;                 first use) and the context uses the shared credential handle of its entry
@@ -113,6 +121,9 @@ endif
 ifndef SCHANNEL_CRED_VERSION
   SCHANNEL_CRED_VERSION     equ   4
 endif
+ifndef SCH_CREDENTIALS_VERSION
+  SCH_CREDENTIALS_VERSION   equ   5
+endif
 ifndef SCH_CRED_NO_DEFAULT_CREDS
   SCH_CRED_NO_DEFAULT_CREDS equ   00000010h
 endif
@@ -165,6 +176,33 @@ ifndef SCHANNEL_CRED
     dwFlags                 DWORD   ?
     dwCredFormat            DWORD   ?
   SCHANNEL_CRED ends
+endif
+
+ifndef TLS_PARAMETERS
+  TLS_PARAMETERS struct
+    cAlpnIds                DWORD   ?
+    rgstrAlpnIds            POINTER ?    ; Array of UNICODE_STRING
+    grbitDisabledProtocols  DWORD   ?    ; SP_PROT_xxx flags of the disabled protocols
+    cDisabledCrypto         DWORD   ?
+    pDisabledCrypto         POINTER ?    ; Array of CRYPTO_SETTINGS
+    dwFlags                 DWORD   ?
+  TLS_PARAMETERS ends
+endif
+
+ifndef SCH_CREDENTIALS
+  SCH_CREDENTIALS struct
+    dwVersion               DWORD   ?    ; SCH_CREDENTIALS_VERSION = 5
+    dwCredFormat            DWORD   ?
+    cCreds                  DWORD   ?    ; Number of certificates
+    paCred                  POINTER ?    ; Array of PCCERT_CONTEXT
+    hRootStore              HANDLE  ?
+    cMappers                DWORD   ?
+    aphMappers              POINTER ?
+    dwSessionLifespan       DWORD   ?
+    dwFlags                 DWORD   ?
+    cTlsParameters          DWORD   ?
+    pTlsParameters          POINTER ?    ; Array of TLS_PARAMETERS
+  SCH_CREDENTIALS ends
 endif
 
 ifndef TimeStamp
@@ -524,6 +562,7 @@ Object TLS_SChannelContext, TLS_SChannelContextID, TLS_Context
   StaticMethod    AbortConnection,    POINTER, DWORD  ; pConnection, dError (0 = no OnError)
   StaticMethod    AcquireCredentials, DWORD, POINTER, POINTER ; dUsage, pSchannelCred, pCertContext -> eax = SECURITY_STATUS
   StaticMethod    ReleaseCredentials
+  StaticMethod    SkipPostHandshake                   ; TLS 1.3 post-handshake message after our close_notify
 
   ; SSPI-Handles
   DefineVariable  hCredential,        CredHandle,     {}  ;Own handle or copy of the cache entry's
@@ -1113,8 +1152,8 @@ Method TLS_SChannelContext.Decrypt, uses xbx xdi xsi, pCiphertext:POINTER, dSize
   .elseif dStatus == SEC_I_RENEGOTIATE
     ; --- SEC_I_RENEGOTIATE: Transition to handshake state ---
     ;After our close_notify no handshake is started any more: a post-handshake message of the
-    ;peer (TLS 1.3 NewSessionTicket, KeyUpdate) is skipped, the state stays TLS_STATE_SHUTDOWN
-    ;and decryption goes on until the peer's close_notify.
+    ;peer (TLS 1.3 NewSessionTicket, KeyUpdate) is only passed to SChannel (SkipPostHandshake),
+    ;the state stays TLS_STATE_SHUTDOWN and decryption goes on until the peer's close_notify.
     .if [xsi].dState != TLS_STATE_SHUTDOWN
       mov [xsi].dState, TLS_STATE_HANDSHAKE
     .endif
@@ -1141,6 +1180,11 @@ Method TLS_SChannelContext.Decrypt, uses xbx xdi xsi, pCiphertext:POINTER, dSize
     inc ecx
     jmp @@FindExtraRenego
   @@RenegoExit:
+    .if [xsi].dState == TLS_STATE_SHUTDOWN
+      .ifBitSet [xsi].dNegotiatedProtocol, SP_PROT_TLS1_3
+        OCall xsi.SkipPostHandshake
+      .endif
+    .endif
     mov eax, OBJ_OK
     jmp @@Exit
 
@@ -1169,6 +1213,83 @@ Method TLS_SChannelContext.Decrypt, uses xbx xdi xsi, pCiphertext:POINTER, dSize
   .endif
 
 @@Exit:
+MethodEnd
+
+; --------------------------------------------------------------------------------------------------
+; Method:     TLS_SChannelContext.SkipPostHandshake
+; Purpose:    Passes a TLS 1.3 post-handshake message (NewSessionTicket, KeyUpdate) that arrives after
+;             our close_notify to InitializeSecurityContext / AcceptSecurityContext. SChannel needs
+;             it: without this call DecryptMessage fails for all data that follows. The state does
+;             not change, and an output token (answer to a KeyUpdate) is dropped, because nothing may
+;             be sent after the close_notify (RFC 8446, 6.1).
+; Arguments:  None. The message is at the start of the reassembly buffer (moved by Decrypt).
+; Return:     Nothing. If SChannel rejects the message, the next Decrypt reports the error.
+
+Method TLS_SChannelContext.SkipPostHandshake, uses xbx xdi xsi
+  local InBuffers[2]:SecBuffer, InBufferDesc:SecBufferDesc
+  local OutBuffer:SecBuffer, OutBufferDesc:SecBufferDesc
+  local dwSSPIOutFlags:DWORD, dContextReq:DWORD, tsExpiry:TimeStamp, dStatus:DWORD
+
+  SetObject xsi
+  mov InBufferDesc.ulVersion, SECBUFFER_VERSION
+  mov InBufferDesc.cBuffers, 2
+  lea xax, InBuffers
+  mov InBufferDesc.pBuffers, xax
+  m2m InBuffers[0 * sizeof SecBuffer].cbBuffer, [xsi].dReassemblyUsed, eax
+  mov InBuffers[0 * sizeof SecBuffer].BufferType, SECBUFFER_TOKEN
+  m2m InBuffers[0 * sizeof SecBuffer].pvBuffer, [xsi].pReassemblyBuffer, xax
+  mov InBuffers[1 * sizeof SecBuffer].cbBuffer, 0
+  mov InBuffers[1 * sizeof SecBuffer].BufferType, SECBUFFER_EMPTY
+  mov InBuffers[1 * sizeof SecBuffer].pvBuffer, NULL
+
+  mov OutBufferDesc.ulVersion, SECBUFFER_VERSION
+  mov OutBufferDesc.cBuffers, 1
+  lea xax, OutBuffer
+  mov OutBufferDesc.pBuffers, xax
+  mov OutBuffer.cbBuffer, 0
+  mov OutBuffer.BufferType, SECBUFFER_TOKEN
+  mov OutBuffer.pvBuffer, NULL
+
+  lea xbx, [xsi].hCredential
+  lea xdi, [xsi].hSecurityContext
+  .if [xsi].bIsClient != FALSE
+    invoke InitializeSecurityContextA, \
+           xbx, \                               ; phCredential
+           xdi, \                               ; phContext
+           [xsi].pTargetName, \                 ; pszTargetName
+           TLS_CLIENT_ISC_FLAGS or ISC_REQ_ALLOCATE_MEMORY, \ ; fContextReq
+           0, \                                 ; Reserved1
+           0, \                                 ; TargetDataRep
+           addr InBufferDesc, \                 ; pInput
+           0, \                                 ; Reserved2
+           NULL, \                              ; phNewContext
+           addr OutBufferDesc, \                ; pOutput
+           addr dwSSPIOutFlags, \               ; pfContextAttr
+           addr tsExpiry                        ; ptsExpiry
+  .else
+    mov eax, TLS_SERVER_ASC_FLAGS
+    .if [xsi].bMutualAuth != FALSE
+      or eax, ASC_REQ_MUTUAL_AUTH
+    .endif
+    mov dContextReq, eax
+    invoke AcceptSecurityContext, \
+           xbx, \                               ; phCredential
+           xdi, \                               ; phContext
+           addr InBufferDesc, \                 ; pInput
+           dContextReq, \                       ; fContextReq
+           0, \                                 ; TargetDataRep
+           NULL, \                              ; phNewContext
+           addr OutBufferDesc, \                ; pOutput
+           addr dwSSPIOutFlags, \               ; pfContextAttr
+           addr tsExpiry                        ; ptsExpiry
+  .endif
+  mov dStatus, eax
+  OCall xsi.FreeToken, addr OutBuffer
+  .if dStatus == SEC_E_OK || dStatus == SEC_I_CONTINUE_NEEDED
+    lea xbx, InBuffers
+    add xbx, sizeof SecBuffer
+    OCall xsi.KeepExtra, xbx, [xsi].pReassemblyBuffer, [xsi].dReassemblyUsed
+  .endif
 MethodEnd
 
 ; --------------------------------------------------------------------------------------------------
@@ -2671,7 +2792,7 @@ MethodEnd
 ; Method:     TLS_SChannelContext.AcquireCredentials
 ; Purpose:    Releases the current credentials and acquires new ones: with a credential cache
 ;             (pCredCache, from the config) the shared handle of its entry, otherwise an own
-;             handle (AcquireCredentialsHandle).
+;             handle (AcquireSChannelHandle).
 ; Arguments:  Arg1: dUsage - SECPKG_CRED_INBOUND (server) or SECPKG_CRED_OUTBOUND (client).
 ;             Arg2: -> SCHANNEL_CRED.
 ;             Arg3: -> CERT_CONTEXT in paCred of the SCHANNEL_CRED or NULL.
@@ -2680,7 +2801,7 @@ MethodEnd
 
 Method TLS_SChannelContext.AcquireCredentials, uses xbx xsi, dUsage:DWORD, pSchannelCred:POINTER, \
                                                 pCertContext:POINTER
-  local pEntry:POINTER, tsExpiry:TimeStamp
+  local pEntry:POINTER
 
   SetObject xsi
   OCall xsi.ReleaseCredentials
@@ -2701,16 +2822,7 @@ Method TLS_SChannelContext.AcquireCredentials, uses xbx xsi, dUsage:DWORD, pScha
   .else
     ; Own handle
     lea xbx, [xsi].hCredential
-    invoke AcquireCredentialsHandleA, \
-           NULL, \                              ; pszPrincipal
-           $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
-           dUsage, \                            ; fCredentialUse
-           NULL, \                              ; pvLogonID
-           pSchannelCred, \                     ; pAuthData
-           NULL, \                              ; pGetKeyFn
-           NULL, \                              ; pvGetKeyArgument
-           xbx, \                               ; phCredential
-           addr tsExpiry                        ; ptsExpiry
+    invoke AcquireSChannelHandle, dUsage, pSchannelCred, xbx
     .if eax == SEC_E_OK
       mov [xsi].bCredentialValid, TRUE
     .endif

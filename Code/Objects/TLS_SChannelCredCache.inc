@@ -1,16 +1,20 @@
 ; ==================================================================================================
 ; Title:      TLS_SChannelCredCache.inc
 ; Author:     Kai Liebenau
-; Version:    C.1.0
+; Version:    C.1.1
 ; Purpose:    ObjAsm credential cache of the SChannel TLS engine. TLS_SChannelContext objects that
 ;             use the same certificate and the same credential parameters share one SSPI
 ;             credential handle instead of acquiring their own on every handshake.
 ; Links:      - https://learn.microsoft.com/en-us/windows/win32/api/sspi/nf-sspi-acquirecredentialshandlea
 ;             - https://learn.microsoft.com/en-us/windows/win32/api/schannel/ns-schannel-schannel_cred
+;             - https://learn.microsoft.com/en-us/windows/win32/api/schannel/ns-schannel-sch_credentials
 ; Notes:      Included by TLS_SChannelContext.inc after the SSPI definitions and compiled into its
 ;             library: applications do not load it separately. Requires TLS_Connection_Config
 ;             (ancestor TLS_CredentialCache) and wincrypt.inc.
-;             Version C.1.0, December 2026
+;             Version C.1.1, December 2026
+;               - New AcquireSChannelHandle: the only caller of AcquireCredentialsHandle, passes the
+;                 credential parameters as SCH_CREDENTIALS, which SChannel requires for TLS 1.3 (O2).
+;             Version C.1.0
 ;               - Initial release (O20 part 2, level 2).
 ; ==================================================================================================
 
@@ -90,6 +94,81 @@ ObjectEnd
 if IMPLEMENT
 
 ; ==================================================================================================
+;    AcquireCredentialsHandle
+; ==================================================================================================
+
+; --------------------------------------------------------------------------------------------------
+; Procedure:  AcquireSChannelHandle
+; Purpose:    Acquires an SSPI credential handle. The parameters come in an SCHANNEL_CRED (also the
+;             key of the credential cache) and are passed to SChannel as SCH_CREDENTIALS: with the
+;             deprecated SCHANNEL_CRED, SChannel never negotiates TLS 1.3.
+; Arguments:  Arg1: dUsage - SECPKG_CRED_INBOUND (server) or SECPKG_CRED_OUTBOUND (client).
+;             Arg2: -> SCHANNEL_CRED (without hRootStore and mappers).
+;             Arg3: -> CredHandle that receives the handle.
+; Return:     eax = SECURITY_STATUS.
+; Notes:      The SCHANNEL_CRED itself is passed (TLS 1.2 at most) if
+;             - it restricts the algorithms: SCH_CREDENTIALS takes no ALG_IDs, and ALG_IDs cannot
+;               describe the TLS 1.3 cipher suites. The restriction is never dropped.
+;             - it sets a cipher strength, which SCH_CREDENTIALS does not have.
+;             - AcquireCredentialsHandle rejects the SCH_CREDENTIALS (before Windows 10 1809).
+;             The enabled protocols are the same in all cases, so no other version gets enabled.
+
+.code
+AcquireSChannelHandle proc uses xbx, dUsage:DWORD, pSchannelCred:POINTER, phCredential:POINTER
+  local Cred:SCH_CREDENTIALS, TlsParams:TLS_PARAMETERS, tsExpiry:TimeStamp
+
+  mov xbx, pSchannelCred
+  .if [xbx].SCHANNEL_CRED.cSupportedAlgs == 0 && \
+      [xbx].SCHANNEL_CRED.dwMinimumCipherStrength == 0 && \
+      [xbx].SCHANNEL_CRED.dwMaximumCipherStrength == 0
+    invoke MemZero, addr TlsParams, sizeof TLS_PARAMETERS
+    mov eax, [xbx].SCHANNEL_CRED.grBitEnabledProtocols
+    .if eax != 0                                        ;0 = system default in both structures
+      not eax                                           ;Everything that is not enabled
+      mov TlsParams.grbitDisabledProtocols, eax
+    .endif
+
+    invoke MemZero, addr Cred, sizeof SCH_CREDENTIALS
+    mov Cred.dwVersion, SCH_CREDENTIALS_VERSION
+    m2m Cred.cCreds, [xbx].SCHANNEL_CRED.cCreds, eax
+    m2m Cred.paCred, [xbx].SCHANNEL_CRED.paCred, xax
+    m2m Cred.dwSessionLifespan, [xbx].SCHANNEL_CRED.dwSessionLifespan, eax
+    m2m Cred.dwFlags, [xbx].SCHANNEL_CRED.dwFlags, eax
+    mov Cred.cTlsParameters, 1
+    lea xax, TlsParams
+    mov Cred.pTlsParameters, xax
+
+    ; ANSI package name in every build (see TLS_SChannelContext)
+    invoke AcquireCredentialsHandleA, \
+           NULL, \                                    ; pszPrincipal
+           $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
+           dUsage, \                                  ; fCredentialUse
+           NULL, \                                    ; pvLogonID
+           addr Cred, \                               ; pAuthData
+           NULL, \                                    ; pGetKeyFn
+           NULL, \                                    ; pvGetKeyArgument
+           phCredential, \                            ; phCredential
+           addr tsExpiry                              ; ptsExpiry
+    .if eax == SEC_E_OK
+      ret
+    .endif
+  .endif
+
+  invoke AcquireCredentialsHandleA, \
+         NULL, \                                      ; pszPrincipal
+         $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
+         dUsage, \                                    ; fCredentialUse
+         NULL, \                                      ; pvLogonID
+         pSchannelCred, \                             ; pAuthData
+         NULL, \                                      ; pGetKeyFn
+         NULL, \                                      ; pvGetKeyArgument
+         phCredential, \                              ; phCredential
+         addr tsExpiry                                ; ptsExpiry
+  ret
+AcquireSChannelHandle endp
+
+
+; ==================================================================================================
 ;    TLS_SChannelCredCache implementation
 ; ==================================================================================================
 
@@ -144,7 +223,7 @@ MethodEnd
 ;             new one with its own AcquireCredentialsHandle call. Removes the unused entries of
 ;             expired certificates first.
 ; Arguments:  Arg1: dUsage - SECPKG_CRED_INBOUND (server) or SECPKG_CRED_OUTBOUND (client).
-;             Arg2: -> SCHANNEL_CRED as for AcquireCredentialsHandle (without hRootStore and
+;             Arg2: -> SCHANNEL_CRED as for AcquireSChannelHandle (without hRootStore and
 ;                   mappers; paCred holds the certificate of Arg3 or nothing).
 ;             Arg3: -> CERT_CONTEXT of the certificate in paCred or NULL.
 ;             Arg4: -> POINTER that receives the TLS_CRED_ENTRY (NULL on failure).
@@ -156,7 +235,7 @@ MethodEnd
 
 Method TLS_SChannelCredCache.Acquire, uses xbx xdi xsi, dUsage:DWORD, pSchannelCred:POINTER, \
                                        pCertContext:POINTER, ppEntry:POINTER
-  local Key:TLS_CRED_ENTRY, Now:FILETIME, tsExpiry:TimeStamp, dHashSize:DWORD, dStatus:DWORD
+  local Key:TLS_CRED_ENTRY, Now:FILETIME, dHashSize:DWORD, dStatus:DWORD
 
   SetObject xsi
   mov xax, ppEntry
@@ -224,18 +303,8 @@ Method TLS_SChannelCredCache.Acquire, uses xbx xdi xsi, dUsage:DWORD, pSchannelC
     invoke MemClone, [xbx].TLS_CRED_ENTRY.pAlgs, Key.pAlgs, edi
   .endif
 
-  ; ANSI package name in every build (see TLS_SChannelContext)
   lea xdi, [xbx].TLS_CRED_ENTRY.hCredential
-  invoke AcquireCredentialsHandleA, \
-         NULL, \                                      ; pszPrincipal
-         $OfsCStrA("Microsoft Unified Security Protocol Provider"), \ ; pszPackage (UNISP_NAME_A)
-         dUsage, \                                    ; fCredentialUse
-         NULL, \                                      ; pvLogonID
-         pSchannelCred, \                             ; pAuthData
-         NULL, \                                      ; pGetKeyFn
-         NULL, \                                      ; pvGetKeyArgument
-         xdi, \                                       ; phCredential
-         addr tsExpiry                                ; ptsExpiry
+  invoke AcquireSChannelHandle, dUsage, pSchannelCred, xdi
   mov dStatus, eax
   inc [xsi].dAcquireCount
   .if eax != SEC_E_OK

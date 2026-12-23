@@ -1,6 +1,6 @@
 = NetCom/TLS – Roadmap
 :toc:
-:revdate: 2026-12-06
+:revdate: 2026-12-23
 
 == Zweck
 
@@ -30,7 +30,7 @@ Die Kennungen `Oxx` sind die Nummern der Befunde aus den Code-Reviews der NetCom
 
 | O37 | Handle-Modell: Verbindungen nur über die ID | Offen | <<o37>>
 | –   | Thread-sichere UI-Benachrichtigungen | Idee | <<ui>>
-| O2  | TLS 1.3 mit `SCH_CREDENTIALS` | Prüfen | <<o2>>
+| O2  | TLS 1.3 mit Cipher-Suite-Einschränkung | Offen | <<o2>>
 | O8  | Keine Sperrprüfung (Revocation) | Idee | <<o8>>
 | –   | ALPN | Idee | <<features>>
 | –   | Session Resumption | Idee | <<features>>
@@ -68,16 +68,14 @@ Details: `Proposals/ThreadSafeCallback-Proposal.adoc`.
 == TLS: Sicherheit und Korrektheit
 
 [[o2]]
-=== O2 – TLS 1.3 mit `SCH_CREDENTIALS` (Prüfen, mittel)
+=== O2 – TLS 1.3 mit Cipher-Suite-Einschränkung (Offen, niedrig)
 
-Die Credentials verwenden `SCHANNEL_CRED` (Version 4) mit `SP_PROT_TLS1_3` in der Default-Maske.
-Microsoft dokumentiert TLS 1.3 nur für `SCH_CREDENTIALS` (mit `TLS_PARAMETERS`); unter Windows 11
-und Server 2022 könnte das auf TLS 1.2 zurückfallen oder in `AcquireCredentialsHandle` scheitern.
-Windows 10 hat kein TLS 1.3 in SChannel, dort ist es nicht prüfbar.
+Die Credentials verwenden seit `TLS_SChannelContext` C.2.15 `SCH_CREDENTIALS`, und TLS 1.3
+funktioniert (getestet unter Server 2022 gegen OpenSSL). Nur ein Kontext mit einer
+Cipher-Suite-Einschränkung (`SetCipherSuites`, ALG_IDs) verwendet noch `SCHANNEL_CRED` und ist
+deshalb auf TLS 1.2 begrenzt.
 
-Vorgesehen: Test unter Windows 11 / Server 2022; Umstellung auf `SCH_CREDENTIALS`
-(`SCH_CREDENTIALS_VERSION` 5, `pTlsParameters->grbitDisabledProtocols`). Die Cipher-Einschränkung
-geht dann über `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
+Vorgesehen: Einschränkung über `TLS_PARAMETERS` / `CRYPTO_SETTINGS`.
 
 [[o8]]
 === O8 – Keine Sperrprüfung (Idee)
